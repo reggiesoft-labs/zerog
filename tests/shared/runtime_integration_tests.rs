@@ -2426,6 +2426,34 @@ fn peer_driving_is_reported_only_while_a_peer_has_the_cursor() -> Result<()> {
 
 #[test]
 #[serial]
+fn cursor_stays_ready_between_crossings_until_the_peer_disconnects() -> Result<()> {
+    with_tokio_runtime(|| {
+        let pair = TestPeerPair::new(PeerEdge::Right, PeerEdge::Left)?;
+        let wait_for_ready = |label: &str, expected: bool| {
+            wait_until(
+                label,
+                DEFAULT_WAIT_TIMEOUT,
+                DEFAULT_WAIT_POLL,
+                || pair.b.cursor_ready() == expected,
+                || pair.b.debug_snapshot(),
+            )
+        };
+
+        wait_for_ready("cursor ready before the first crossing", true)?;
+        drive_to_edge(&pair.a, PeerEdge::Right, 540)?;
+        pair.a.emergency_unlock()?;
+        std::thread::sleep(TRANSITION_COOLDOWN_WAIT);
+        assert!(!pair.b.peer_driving());
+        assert!(pair.b.cursor_ready());
+
+        pair.a.stop()?;
+        wait_for_ready("cursor released after the peer left", false)?;
+        Ok(())
+    })
+}
+
+#[test]
+#[serial]
 fn removing_the_driving_peer_releases_input_after_its_last_injected_event() -> Result<()> {
     with_tokio_runtime(|| {
         let pair = drive_b_with_button_held()?;

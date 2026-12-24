@@ -274,6 +274,10 @@ impl EventInjection for ServiceBackedInjection {
         self.fallback.set_peer_driving(driving);
     }
 
+    fn keep_cursor_ready(&self, ready: bool) {
+        self.fallback.keep_cursor_ready(ready);
+    }
+
     fn declare_user_activity(&self) -> Result<()> {
         self.fallback.declare_user_activity()
     }

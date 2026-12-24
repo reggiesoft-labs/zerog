@@ -421,6 +421,11 @@ impl InputLoopState {
             run_timeout_check(ctx, endpoint, &mut self.motion.smoother);
             ctx.injection
                 .set_peer_driving(ctx.mode_phase.receiving_session().is_some());
+            let peer_connected = endpoint
+                .all_connections()
+                .iter()
+                .any(|conn| !conn.is_closed() && !conn.peer_id().is_empty());
+            ctx.injection.keep_cursor_ready(peer_connected);
             endpoint.prune_closed();
             self.last_timeout_check = Instant::now();
         }
@@ -487,6 +492,7 @@ async fn run_input_loop(
         }
     }
     perform_emergency_unlock(&ctx);
+    ctx.injection.keep_cursor_ready(false);
 }
 
 fn tick_smoother(

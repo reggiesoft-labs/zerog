@@ -58,7 +58,7 @@ pub(crate) struct WindowsEventInjection {
     pressed_keys: PressedKeys,
     /// Tracks currently pressed mouse buttons (bitmask).
     pressed_buttons: AtomicU8,
-    /// Shows the pointer while a peer drives a PC with no mouse attached.
+    /// Shows the pointer while a peer is connected to a PC with no mouse attached.
     /// Only the in-session app owns this; the input service leaves it alone.
     forced_cursor: Option<ForcedCursor>,
 }
@@ -382,12 +382,6 @@ impl EventInjection for WindowsEventInjection {
             }
         }
 
-        // Every way a peer's session ends calls this, so the peer's pointer
-        // no longer needs forcing on.
-        if let Some(forced_cursor) = &self.forced_cursor {
-            forced_cursor.restore();
-        }
-
         Ok(())
     }
 
@@ -420,9 +414,9 @@ impl EventInjection for WindowsEventInjection {
         Ok(())
     }
 
-    fn set_peer_driving(&self, driving: bool) {
+    fn keep_cursor_ready(&self, ready: bool) {
         if let Some(forced_cursor) = &self.forced_cursor {
-            if driving {
+            if ready {
                 forced_cursor.show_if_no_mouse();
             } else {
                 forced_cursor.restore();

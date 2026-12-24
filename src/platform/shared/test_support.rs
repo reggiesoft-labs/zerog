@@ -291,6 +291,7 @@ pub struct TestInjectionState {
     fail_cursor_hidden: AtomicBool,
     caps_lock: AtomicBool,
     peer_driving: AtomicBool,
+    cursor_ready: AtomicBool,
 }
 
 impl TestInjectionState {
@@ -464,6 +465,10 @@ impl EventInjection for TestInjection {
 
     fn set_peer_driving(&self, driving: bool) {
         self.state.peer_driving.store(driving, Ordering::SeqCst);
+    }
+
+    fn keep_cursor_ready(&self, ready: bool) {
+        self.state.cursor_ready.store(ready, Ordering::SeqCst);
     }
 
     fn declare_user_activity(&self) -> Result<()> {
@@ -912,6 +917,10 @@ impl TestPeer {
 
     pub fn stop(&self) -> Result<()> {
         self.engine.stop()
+    }
+
+    pub fn cursor_ready(&self) -> bool {
+        self.injection.cursor_ready.load(Ordering::SeqCst)
     }
 
     pub fn peer_driving(&self) -> bool {

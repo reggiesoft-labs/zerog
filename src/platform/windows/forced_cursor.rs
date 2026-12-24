@@ -1,9 +1,10 @@
-//! Keeps the Windows pointer visible while a peer drives it on a PC with no mouse.
+//! Keeps the Windows pointer visible while a peer is connected to a PC with no mouse.
 //!
 //! Windows does not draw the pointer when no mouse is attached, and injected
 //! mouse input does not bring it back. Turning Mouse Keys on makes Windows draw
-//! it. The user's own Mouse Keys settings are saved first and put back when the
-//! peer's session ends or a mouse is attached.
+//! it, but only at its next once-a-second check, so Mouse Keys stays on between
+//! crossings. The user's own Mouse Keys settings are saved first and put back
+//! when the last peer disconnects or a mouse is attached.
 
 use std::mem::size_of;
 use std::sync::Mutex;
@@ -31,20 +32,31 @@ struct Forced {
     user_settings: MOUSEKEYS,
     mouse_devices: usize,
     applied_at: Instant,
+    num_lock: bool,
 }
 
 #[derive(Debug, PartialEq, Eq)]
 enum Upkeep {
     PutBack,
     Reapply,
+    FollowNumLock,
     Leave,
 }
 
-fn upkeep(mouse_attached: bool, mouse_present: bool, since_applied: Duration) -> Upkeep {
+fn upkeep(
+    mouse_attached: bool,
+    mouse_present: bool,
+    num_lock_changed: bool,
+    since_applied: Duration,
+) -> Upkeep {
     if mouse_attached {
         Upkeep::PutBack
-    } else if !mouse_present && since_applied >= REAPPLY_INTERVAL {
+    } else if since_applied < REAPPLY_INTERVAL {
+        Upkeep::Leave
+    } else if !mouse_present {
         Upkeep::Reapply
+    } else if num_lock_changed {
+        Upkeep::FollowNumLock
     } else {
         Upkeep::Leave
     }
@@ -63,21 +75,29 @@ impl ForcedCursor {
         let mut forced_state = self.forced.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(current) = forced_state.as_mut() {
             let mouse_devices = mouse_device_count();
+            let num_lock = num_lock_on();
             match upkeep(
                 mouse_devices > current.mouse_devices,
                 mouse_present(),
+                num_lock != current.num_lock,
                 current.applied_at.elapsed(),
             ) {
                 Upkeep::PutBack => put_back(&mut forced_state),
                 Upkeep::Reapply => {
                     current.mouse_devices = mouse_devices;
                     current.applied_at = Instant::now();
-                    let reapplied = switch_on(current.user_settings, true);
+                    current.num_lock = num_lock;
+                    let reapplied = switch_on(current.user_settings, num_lock, true);
                     tracing::info!(
                         domain = "runtime.cursor",
                         reapplied,
                         "Mouse Keys stopped showing the pointer: turned it off and on again"
                     );
+                }
+                Upkeep::FollowNumLock => {
+                    current.applied_at = Instant::now();
+                    current.num_lock = num_lock;
+                    switch_on(current.user_settings, num_lock, false);
                 }
                 Upkeep::Leave => {}
             }
@@ -92,7 +112,8 @@ impl ForcedCursor {
         user_settings.dwFlags = user_flags(user_settings.dwFlags, profile_flags());
         let mouse_devices = mouse_device_count();
         let already_on = user_settings.dwFlags & MKF_MOUSEKEYSON != 0;
-        if switch_on(user_settings, already_on) {
+        let num_lock = num_lock_on();
+        if switch_on(user_settings, num_lock, already_on) {
             tracing::info!(
                 domain = "runtime.cursor",
                 "no mouse attached: turned Mouse Keys on so Windows shows the pointer"
@@ -101,6 +122,7 @@ impl ForcedCursor {
                 user_settings,
                 mouse_devices,
                 applied_at: Instant::now(),
+                num_lock,
             });
         } else {
             tracing::warn!(
@@ -128,7 +150,7 @@ fn mouse_present() -> bool {
     unsafe { GetSystemMetrics(SM_MOUSEPRESENT) != 0 }
 }
 
-fn switch_on(user_settings: MOUSEKEYS, off_first: bool) -> bool {
+fn switch_on(user_settings: MOUSEKEYS, num_lock: bool, off_first: bool) -> bool {
     if off_first {
         // Working Mouse Keys makes Windows report a mouse, so getting here
         // means the setting reads on without being in effect (seen on a
@@ -144,7 +166,7 @@ fn switch_on(user_settings: MOUSEKEYS, off_first: bool) -> bool {
     forced.dwFlags &= !MKF_INDICATOR;
     // Keep the number pad typing numbers: Mouse Keys only reacts in the
     // Num Lock state the keyboard is not in now.
-    if num_lock_on() {
+    if num_lock {
         forced.dwFlags &= !MKF_REPLACENUMBERS;
     } else {
         forced.dwFlags |= MKF_REPLACENUMBERS;
@@ -282,15 +304,22 @@ mod tests {
 
     #[test]
     fn mouse_keys_that_stopped_working_is_reapplied_at_a_limited_rate() {
-        assert_eq!(upkeep(false, false, REAPPLY_INTERVAL), Upkeep::Reapply);
-        assert_eq!(upkeep(false, false, Duration::ZERO), Upkeep::Leave);
-        assert_eq!(upkeep(false, true, REAPPLY_INTERVAL), Upkeep::Leave);
+        assert_eq!(upkeep(false, false, false, REAPPLY_INTERVAL), Upkeep::Reapply);
+        assert_eq!(upkeep(false, false, false, Duration::ZERO), Upkeep::Leave);
+        assert_eq!(upkeep(false, true, false, REAPPLY_INTERVAL), Upkeep::Leave);
+    }
+
+    #[test]
+    fn number_pad_follows_num_lock_at_a_limited_rate() {
+        assert_eq!(upkeep(false, true, true, REAPPLY_INTERVAL), Upkeep::FollowNumLock);
+        assert_eq!(upkeep(false, true, true, Duration::ZERO), Upkeep::Leave);
+        assert_eq!(upkeep(false, false, true, REAPPLY_INTERVAL), Upkeep::Reapply);
     }
 
     #[test]
     fn attaching_a_mouse_puts_the_user_settings_back() {
-        assert_eq!(upkeep(true, true, Duration::ZERO), Upkeep::PutBack);
-        assert_eq!(upkeep(true, false, REAPPLY_INTERVAL), Upkeep::PutBack);
+        assert_eq!(upkeep(true, true, false, Duration::ZERO), Upkeep::PutBack);
+        assert_eq!(upkeep(true, false, false, REAPPLY_INTERVAL), Upkeep::PutBack);
     }
 
     #[test]
