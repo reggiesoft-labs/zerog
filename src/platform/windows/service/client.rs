@@ -23,6 +23,12 @@ pub struct WindowsInputStatus {
     pub service_reachable: bool,
 }
 
+#[cfg(target_os = "windows")]
+const BARRIER_PROBE_INTERVAL: Duration = Duration::from_millis(100);
+
+#[cfg(target_os = "windows")]
+static ADMIN_WINDOW_BLOCKED_INPUT: AtomicBool = AtomicBool::new(false);
+
 pub struct ServiceBackedInjection {
     fallback: Arc<dyn EventInjection>,
     marker: u64,
@@ -30,16 +36,25 @@ pub struct ServiceBackedInjection {
     held_buttons: AtomicU8,
     held_keys: PressedKeys,
     release_pending: AtomicBool,
+    peer_driving: AtomicBool,
     #[cfg(target_os = "windows")]
-    secure_probe: std::sync::Mutex<SecureProbe>,
+    barrier_probe: std::sync::Mutex<BarrierProbe>,
     #[cfg(target_os = "windows")]
     pipe: std::sync::Mutex<PipeLink>,
 }
 
 #[cfg(target_os = "windows")]
-struct SecureProbe {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InputBarrier {
+    None,
+    SecureDesktop,
+    AdminWindow,
+}
+
+#[cfg(target_os = "windows")]
+struct BarrierProbe {
     checked_at: Option<std::time::Instant>,
-    secure_active: bool,
+    barrier: InputBarrier,
 }
 
 impl ServiceBackedInjection {
@@ -50,10 +65,11 @@ impl ServiceBackedInjection {
             held_buttons: AtomicU8::new(0),
             held_keys: PressedKeys::default(),
             release_pending: AtomicBool::new(false),
+            peer_driving: AtomicBool::new(false),
             #[cfg(target_os = "windows")]
-            secure_probe: std::sync::Mutex::new(SecureProbe {
+            barrier_probe: std::sync::Mutex::new(BarrierProbe {
                 checked_at: None,
-                secure_active: false,
+                barrier: InputBarrier::None,
             }),
             #[cfg(target_os = "windows")]
             pipe: std::sync::Mutex::new(PipeLink::new()),
@@ -89,29 +105,32 @@ impl ServiceBackedInjection {
         }
         #[cfg(target_os = "windows")]
         {
-            if self.use_privileged_service() {
-                let envelope = Envelope {
-                    version: PROTOCOL_VERSION,
-                    marker: self.marker,
-                    op,
-                };
-                match self.send(&envelope) {
-                    Ok(()) => Ok(()),
-                    Err(_) => fallback(),
+            let barrier = self.input_barrier();
+            let releases = matches!(
+                op,
+                InputOp::KeyRelease { .. } | InputOp::MouseButton { pressed: false, .. }
+            );
+            let envelope = Envelope {
+                version: PROTOCOL_VERSION,
+                marker: self.marker,
+                op,
+            };
+            if barrier == InputBarrier::None {
+                return fallback().or_else(|_| self.send(&envelope));
+            }
+            if self.send(&envelope).is_ok() {
+                return Ok(());
+            }
+            let direct = fallback();
+            if barrier == InputBarrier::AdminWindow {
+                if self.peer_driving.load(Ordering::Relaxed) {
+                    ADMIN_WINDOW_BLOCKED_INPUT.store(true, Ordering::Relaxed);
                 }
-            } else {
-                match fallback() {
-                    Ok(()) => Ok(()),
-                    Err(_) => {
-                        let envelope = Envelope {
-                            version: PROTOCOL_VERSION,
-                            marker: self.marker,
-                            op,
-                        };
-                        self.send(&envelope)
-                    }
+                if releases {
+                    bail!("an administrator window is blocking the release");
                 }
             }
+            direct
         }
         #[cfg(not(target_os = "windows"))]
         {
@@ -121,21 +140,26 @@ impl ServiceBackedInjection {
     }
 
     #[cfg(target_os = "windows")]
-    fn use_privileged_service(&self) -> bool {
-        let mut probe = match self.secure_probe.lock() {
+    fn input_barrier(&self) -> InputBarrier {
+        let mut probe = match self.barrier_probe.lock() {
             Ok(probe) => probe,
-            Err(_) => return false,
+            Err(_) => return InputBarrier::None,
         };
         let now = std::time::Instant::now();
         if let Some(checked_at) = probe.checked_at
-            && now.duration_since(checked_at) < Duration::from_millis(500)
+            && now.duration_since(checked_at) < BARRIER_PROBE_INTERVAL
         {
-            return probe.secure_active;
+            return probe.barrier;
         }
-        let secure_active = secure_desktop_active();
-        probe.secure_active = secure_active;
+        probe.barrier = if secure_desktop_active() {
+            InputBarrier::SecureDesktop
+        } else if admin_window_active() {
+            InputBarrier::AdminWindow
+        } else {
+            InputBarrier::None
+        };
         probe.checked_at = Some(now);
-        secure_active
+        probe.barrier
     }
 
     #[cfg(target_os = "windows")]
@@ -246,6 +270,7 @@ impl EventInjection for ServiceBackedInjection {
     }
 
     fn set_peer_driving(&self, driving: bool) {
+        self.peer_driving.store(driving, Ordering::Relaxed);
         self.fallback.set_peer_driving(driving);
     }
 
@@ -409,6 +434,95 @@ fn owned_by_service(pipe: windows_sys::Win32::Foundation::HANDLE) -> bool {
 impl Drop for PipeLink {
     fn drop(&mut self) {
         self.close();
+    }
+}
+
+/// Reports, once per occurrence, that a peer's input was blocked by an
+/// administrator window while the input service was unavailable.
+#[cfg(target_os = "windows")]
+pub fn take_admin_window_blocked() -> bool {
+    ADMIN_WINDOW_BLOCKED_INPUT.swap(false, Ordering::Relaxed)
+}
+
+#[cfg(target_os = "windows")]
+enum ProcessRights {
+    Level(u32),
+    Hidden,
+    Gone,
+}
+
+#[cfg(target_os = "windows")]
+fn outranks(target: ProcessRights, own_level: u32) -> bool {
+    use windows_sys::Win32::System::SystemServices::SECURITY_MANDATORY_HIGH_RID;
+
+    match target {
+        ProcessRights::Level(level) => level > own_level,
+        ProcessRights::Hidden => own_level < SECURITY_MANDATORY_HIGH_RID as u32,
+        ProcessRights::Gone => false,
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn admin_window_active() -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetForegroundWindow, GetWindowThreadProcessId,
+    };
+
+    let own_id = std::process::id();
+    let mut process_id = 0;
+    unsafe { GetWindowThreadProcessId(GetForegroundWindow(), &mut process_id) };
+    if process_id == 0 || process_id == own_id {
+        return false;
+    }
+    match process_rights(own_id) {
+        ProcessRights::Level(own_level) => outranks(process_rights(process_id), own_level),
+        _ => false,
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn process_rights(process_id: u32) -> ProcessRights {
+    use windows_sys::Win32::Foundation::{CloseHandle, ERROR_ACCESS_DENIED, GetLastError, HANDLE};
+    use windows_sys::Win32::Security::{
+        GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, TOKEN_MANDATORY_LABEL,
+        TOKEN_QUERY, TokenIntegrityLevel,
+    };
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+
+    let denied_or_gone = || match unsafe { GetLastError() } {
+        ERROR_ACCESS_DENIED => ProcessRights::Hidden,
+        _ => ProcessRights::Gone,
+    };
+    unsafe {
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, process_id);
+        if process.is_null() {
+            return denied_or_gone();
+        }
+        let mut token: HANDLE = std::ptr::null_mut();
+        if OpenProcessToken(process, TOKEN_QUERY, &mut token) == 0 {
+            let rights = denied_or_gone();
+            CloseHandle(process);
+            return rights;
+        }
+        CloseHandle(process);
+        let mut buffer = [0u64; 16];
+        let mut returned = 0u32;
+        let ok = GetTokenInformation(
+            token,
+            TokenIntegrityLevel,
+            buffer.as_mut_ptr().cast(),
+            std::mem::size_of_val(&buffer) as u32,
+            &mut returned,
+        );
+        CloseHandle(token);
+        if ok == 0 {
+            return ProcessRights::Gone;
+        }
+        let sid = (*(buffer.as_ptr() as *const TOKEN_MANDATORY_LABEL)).Label.Sid;
+        let last = u32::from(*GetSidSubAuthorityCount(sid)).saturating_sub(1);
+        ProcessRights::Level(*GetSidSubAuthority(sid, last))
     }
 }
 
@@ -1202,8 +1316,20 @@ mod tests {
         shown: bool,
     ) {
         direct.blocked.store(shown, Ordering::SeqCst);
-        let mut probe = injection.secure_probe.lock().unwrap();
-        probe.secure_active = shown;
+        set_barrier(
+            injection,
+            if shown {
+                InputBarrier::SecureDesktop
+            } else {
+                InputBarrier::None
+            },
+        );
+    }
+
+    #[cfg(target_os = "windows")]
+    fn set_barrier(injection: &ServiceBackedInjection, barrier: InputBarrier) {
+        let mut probe = injection.barrier_probe.lock().unwrap();
+        probe.barrier = barrier;
         // A future check time keeps the real desktop from being probed.
         probe.checked_at = Some(std::time::Instant::now() + Duration::from_secs(60));
     }
@@ -1265,6 +1391,70 @@ mod tests {
                 "button left held: {ops:?}"
             );
         });
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn input_for_an_admin_window_goes_through_the_service() {
+        crate::platform::shared::test_support::with_temp_home(|| {
+            let server = record_pipe_ops();
+            let direct = Arc::new(DesktopBoundInjection::default());
+            let injection = ServiceBackedInjection::new(direct.clone(), 42);
+            injection.pipe.lock().unwrap().is_service_pipe = |_| true;
+            set_barrier(&injection, InputBarrier::AdminWindow);
+            injection.inject_mouse_button(0, true).unwrap();
+            injection.inject_mouse_button(0, false).unwrap();
+            drop(injection);
+            assert_eq!(
+                server.join().unwrap(),
+                vec![
+                    InputOp::MouseButton { button: 0, pressed: true },
+                    InputOp::MouseButton { button: 0, pressed: false },
+                ]
+            );
+            assert!(direct.buttons.lock().unwrap().is_empty());
+        });
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn admin_window_without_the_service_is_reported_and_releases_are_retried() {
+        crate::platform::shared::test_support::with_temp_home(|| {
+            let direct = Arc::new(DesktopBoundInjection::default());
+            let injection = ServiceBackedInjection::new(direct.clone(), 42);
+            set_barrier(&injection, InputBarrier::None);
+            injection.inject_mouse_button(0, true).unwrap();
+            set_barrier(&injection, InputBarrier::AdminWindow);
+            take_admin_window_blocked();
+            injection.inject_mouse_move(1, 1).unwrap();
+            assert!(!take_admin_window_blocked());
+            injection.set_peer_driving(true);
+            assert!(injection.inject_mouse_button(0, false).is_err());
+            assert!(take_admin_window_blocked());
+            assert!(!take_admin_window_blocked());
+            injection.release_all_keys().unwrap();
+            set_barrier(&injection, InputBarrier::None);
+            direct.buttons.lock().unwrap().clear();
+            injection.inject_mouse_move(2, 2).unwrap();
+            assert_eq!(*direct.buttons.lock().unwrap(), vec![(0, false)]);
+        });
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn only_processes_with_higher_rights_outrank_the_app() {
+        const MEDIUM: u32 = 0x2000;
+        const HIGH: u32 = 0x3000;
+        assert!(outranks(ProcessRights::Level(HIGH), MEDIUM));
+        assert!(!outranks(ProcessRights::Level(MEDIUM), MEDIUM));
+        assert!(!outranks(ProcessRights::Level(HIGH), HIGH));
+        assert!(outranks(ProcessRights::Hidden, MEDIUM));
+        assert!(!outranks(ProcessRights::Hidden, HIGH));
+        assert!(!outranks(ProcessRights::Gone, MEDIUM));
+        assert!(matches!(
+            process_rights(std::process::id()),
+            ProcessRights::Level(_)
+        ));
     }
 
     #[cfg(target_os = "windows")]

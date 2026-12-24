@@ -2002,16 +2002,16 @@ function renderWindowsInputStatus() {
   if (ui.windowsInputStatus) {
     if (status.service_running) {
       ui.windowsInputStatus.className = "setting-help uac-status uac-status--active";
-      ui.windowsInputStatus.textContent = "Active — remote control works during admin prompts.";
+      ui.windowsInputStatus.textContent = "Active — remote control works in admin prompts and admin windows such as Task Manager.";
     } else if (status.secure_desktop_enabled === false) {
       ui.windowsInputStatus.className = "setting-help uac-status uac-status--warning";
-      ui.windowsInputStatus.textContent = "Standard desktop active (less secure) — remote input works.";
+      ui.windowsInputStatus.textContent = "Standard desktop active (less secure) — admin prompts and admin windows such as Task Manager can still freeze remote input.";
     } else if (status.service_installed) {
       ui.windowsInputStatus.className = "setting-help uac-status uac-status--warning";
-      ui.windowsInputStatus.textContent = "Service stopped — prompts will freeze remote input.";
+      ui.windowsInputStatus.textContent = "Service stopped — admin prompts and admin windows such as Task Manager will freeze remote input.";
     } else {
       ui.windowsInputStatus.className = "setting-help uac-status uac-status--disabled";
-      ui.windowsInputStatus.textContent = "Disabled — admin prompts will freeze remote input.";
+      ui.windowsInputStatus.textContent = "Disabled — admin prompts and admin windows such as Task Manager will freeze remote input.";
     }
   }
 

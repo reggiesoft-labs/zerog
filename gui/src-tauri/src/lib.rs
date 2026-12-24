@@ -1319,6 +1319,9 @@ pub fn run() {
             let controller = state.controller.clone();
             let listen_port = state.listen_port;
 
+            #[cfg(target_os = "windows")]
+            tauri::async_runtime::spawn(notify_blocked_by_admin_window(app_handle.clone()));
+
             // Defer controller start and event subscription to after runtime is ready.
             // setup() runs before tokio runtime is active, so we must spawn this.
             tauri::async_runtime::spawn(run_controller(app_handle, controller, listen_port));
@@ -1342,6 +1345,37 @@ pub fn run() {
         }
         _ => {}
     });
+}
+
+#[cfg(target_os = "windows")]
+async fn notify_blocked_by_admin_window(app_handle: tauri::AppHandle) {
+    use tauri_plugin_notification::NotificationExt;
+
+    const CHECK_INTERVAL: Duration = Duration::from_millis(500);
+    const REPEAT_INTERVAL: Duration = Duration::from_secs(600);
+
+    let mut last_shown: Option<Instant> = None;
+    loop {
+        tokio::time::sleep(CHECK_INTERVAL).await;
+        if !zerog::platform::service::client::take_admin_window_blocked()
+            || last_shown.is_some_and(|shown| shown.elapsed() < REPEAT_INTERVAL)
+        {
+            continue;
+        }
+        last_shown = Some(Instant::now());
+        if let Err(error) = app_handle
+            .notification()
+            .builder()
+            .title("Windows is blocking remote control")
+            .body("The active window runs as administrator. Use this PC's own mouse or keyboard to leave it. To control these windows remotely, turn on UAC Control in ZeroG's settings.")
+            .show()
+        {
+            let _ = writeln!(
+                std::io::stderr(),
+                "[gui-setup] failed to show admin window notification: {error}"
+            );
+        }
+    }
 }
 
 async fn start_controller(
