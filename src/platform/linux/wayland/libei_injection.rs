@@ -15,6 +15,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
+use super::caps_lock;
 use super::display::WaylandDisplayManager;
 use super::portal::{self, PortalSession};
 use super::runtime::wayland_runtime_handle;
@@ -45,6 +46,28 @@ pub(crate) enum InjectionCommand {
     Shutdown,
 }
 
+const HID_CAPS_LOCK: u32 = 0x39;
+const XKB_LOCK_MODIFIER: u32 = 1 << 1;
+
+type CapsLockState = Arc<Mutex<Option<bool>>>;
+
+fn track_caps_lock(event: &reis::event::EiEvent, caps_lock: &CapsLockState) {
+    use reis::event::EiEvent;
+
+    let state = match event {
+        EiEvent::KeyboardModifiers(modifiers) => {
+            Some(modifiers.locked & XKB_LOCK_MODIFIER != 0)
+        }
+        EiEvent::DevicePaused(paused)
+            if paused.device.interface::<reis::ei::Keyboard>().is_some() =>
+        {
+            None
+        }
+        _ => return,
+    };
+    *caps_lock.lock().unwrap_or_else(|error| error.into_inner()) = state;
+}
+
 /// Native libei-based input injection.
 ///
 /// Sends injection commands through a bounded channel into an async task that
@@ -57,6 +80,7 @@ pub(crate) struct LibeiInjection {
     /// Set of mouse button indices currently reported as pressed (for release_all_keys).
     pressed_buttons: Mutex<HashSet<u8>>,
     cursor_hidden: AtomicBool,
+    caps_lock: CapsLockState,
     /// Portal session providing the RemoteDesktop EIS fd.
     portal: Arc<PortalSession>,
 }
@@ -83,14 +107,17 @@ impl LibeiInjection {
 
         let (cmd_tx, cmd_rx) = flume::bounded(256);
 
+        let caps_lock = CapsLockState::default();
+
         // Spawn the injection loop on the Wayland async runtime.
-        wayland_runtime_handle().spawn(injection_loop(eis_fd, cmd_rx));
+        wayland_runtime_handle().spawn(injection_loop(eis_fd, cmd_rx, Arc::clone(&caps_lock)));
 
         Ok(Self {
             cmd_tx,
             pressed_keys: Mutex::new(HashSet::new()),
             pressed_buttons: Mutex::new(HashSet::new()),
             cursor_hidden: AtomicBool::new(false),
+            caps_lock,
             portal,
         })
     }
@@ -153,6 +180,19 @@ impl EventInjection for LibeiInjection {
             keys.remove(&keycode);
         }
         self.send(InjectionCommand::KeyRelease { keycode })
+    }
+
+    fn caps_lock_active(&self) -> Option<bool> {
+        caps_lock::keyboard_light()
+            .or_else(|| *self.caps_lock.lock().unwrap_or_else(|error| error.into_inner()))
+    }
+
+    fn set_caps_lock(&self, active: bool) -> Result<()> {
+        if self.caps_lock_active() != Some(!active) {
+            return Ok(());
+        }
+        self.inject_key_press(HID_CAPS_LOCK)?;
+        self.inject_key_release(HID_CAPS_LOCK)
     }
 
     fn set_cursor_hidden(&self, hidden: bool) -> Result<()> {
@@ -320,7 +360,11 @@ fn apply_emulation_event(
 /// Sender/emulation mode, performs the handshake, then processes
 /// `InjectionCommand` values from the channel, translating each into the
 /// appropriate libei sequence.
-async fn injection_loop(eis_fd: std::os::fd::OwnedFd, cmd_rx: flume::Receiver<InjectionCommand>) {
+async fn injection_loop(
+    eis_fd: std::os::fd::OwnedFd,
+    cmd_rx: flume::Receiver<InjectionCommand>,
+    caps_lock: CapsLockState,
+) {
     use reis::ei;
     use std::os::unix::net::UnixStream;
 
@@ -447,6 +491,7 @@ async fn injection_loop(eis_fd: std::os::fd::OwnedFd, cmd_rx: flume::Receiver<In
             }
         };
 
+        track_caps_lock(&ei_event, &caps_lock);
         if apply_emulation_event(&ei_event, &mut emulation, &mut sequence, &context) {
             continue;
         }
@@ -511,14 +556,17 @@ async fn injection_loop(eis_fd: std::os::fd::OwnedFd, cmd_rx: flume::Receiver<In
             biased;
             event = convert_stream.next() => {
                 let connected = match event {
-                    Some(Ok(event)) => apply_compositor_event(
-                        event,
-                        &context,
-                        &mut pointer_device,
-                        &mut keyboard_device,
-                        &mut emulation,
-                        &mut sequence,
-                    ),
+                    Some(Ok(event)) => {
+                        track_caps_lock(&event, &caps_lock);
+                        apply_compositor_event(
+                            event,
+                            &context,
+                            &mut pointer_device,
+                            &mut keyboard_device,
+                            &mut emulation,
+                            &mut sequence,
+                        )
+                    }
                     Some(Err(e)) => {
                         tracing::warn!("libei injection: event stream error: {e:?}");
                         false
@@ -865,6 +913,7 @@ mod tests {
             pressed_keys: Mutex::new(HashSet::new()),
             pressed_buttons: Mutex::new(HashSet::new()),
             cursor_hidden: AtomicBool::new(false),
+            caps_lock: CapsLockState::default(),
             portal: Arc::clone(&portal),
         };
         assert!(portal.rd_active());
@@ -891,11 +940,48 @@ mod tests {
                 .enable_all()
                 .build()
                 .expect("test tokio runtime");
-            runtime.block_on(injection_loop(fd, cmd_rx));
+            runtime.block_on(injection_loop(fd, cmd_rx, CapsLockState::default()));
         });
         server.join();
         loop_thread.join().expect("injection loop thread panicked");
         assert!(cmd_tx.send(InjectionCommand::ReleaseAllKeys).is_err());
+    }
+
+    #[test]
+    fn caps_lock_follows_the_state_reported_by_the_compositor() {
+        let (locked_tx, locked_rx) = mpsc::channel::<u32>();
+        let server = spawn(move |session| {
+            let seat = session.advertise_seat();
+            session.wait_for_bind();
+            let keyboard = session.create_device(&seat, "keyboard", &[DeviceCapability::Keyboard]);
+            keyboard.resume(2);
+            while let Ok(locked) = locked_rx.recv() {
+                keyboard.modifiers(3, locked);
+            }
+        });
+        let fd: OwnedFd = server.connect().into();
+        let (_cmd_tx, cmd_rx) = flume::bounded(256);
+        let caps_lock = CapsLockState::default();
+        let loop_state = Arc::clone(&caps_lock);
+        let loop_thread = std::thread::spawn(move || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("test tokio runtime")
+                .block_on(injection_loop(fd, cmd_rx, loop_state));
+        });
+        assert_eq!(*caps_lock.lock().unwrap(), None);
+        for (locked, expected) in [(0b10010, true), (0b10000, false), (0b10, true)] {
+            locked_tx.send(locked).unwrap();
+            let deadline = Instant::now() + WAIT_TIMEOUT;
+            while *caps_lock.lock().unwrap() != Some(expected) {
+                assert!(Instant::now() < deadline, "never saw {expected}");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+        drop(locked_tx);
+        server.join();
+        loop_thread.join().expect("injection loop thread panicked");
     }
 
     #[test]
@@ -917,7 +1003,7 @@ mod tests {
             .expect("test tokio runtime");
         let handle = runtime.handle().clone();
         let loop_thread = std::thread::spawn(move || {
-            runtime.block_on(injection_loop(fd, cmd_rx));
+            runtime.block_on(injection_loop(fd, cmd_rx, CapsLockState::default()));
         });
         ready_rx.recv_timeout(WAIT_TIMEOUT).expect("seat never bound");
         std::thread::sleep(Duration::from_millis(750));
@@ -980,7 +1066,7 @@ mod tests {
                 .enable_all()
                 .build()
                 .expect("test tokio runtime");
-            runtime.block_on(injection_loop(fd, cmd_rx));
+            runtime.block_on(injection_loop(fd, cmd_rx, CapsLockState::default()));
         });
 
         ready_rx

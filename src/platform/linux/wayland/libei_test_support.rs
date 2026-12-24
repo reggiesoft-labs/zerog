@@ -334,6 +334,12 @@ impl TestDevice {
         handle.key(key, state);
     }
 
+    pub(crate) fn modifiers(&self, serial: u32, locked: u32) {
+        let handle = self.keyboard.as_ref().expect("device has no keyboard");
+        handle.modifiers(serial, 0, locked, 0, 0);
+        self.context.flush().expect("flush modifiers");
+    }
+
     /// Emit a smooth scroll delta.
     pub(crate) fn scroll(&self, x: f32, y: f32) {
         let handle = self.scroll.as_ref().expect("device has no scroll");

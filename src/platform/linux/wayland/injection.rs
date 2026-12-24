@@ -18,6 +18,7 @@ use anyhow::Result;
 use crate::platform::EventInjection;
 
 use super::super::x11::injection::X11EventInjection;
+use super::caps_lock;
 use super::session;
 
 #[cfg(feature = "linux-wayland")]
@@ -132,6 +133,26 @@ impl EventInjection for WaylandEventInjection {
             InjectionBackend::NativeLibei(inner) => inner.inject_key_release(keycode),
             InjectionBackend::XWayland(inner) => inner.inject_key_release(keycode),
             InjectionBackend::Unavailable => Err(Self::unavailable_error()),
+        }
+    }
+
+    fn caps_lock_active(&self) -> Option<bool> {
+        match &self.backend {
+            #[cfg(feature = "linux-wayland")]
+            InjectionBackend::NativeLibei(inner) => inner.caps_lock_active(),
+            InjectionBackend::XWayland(inner) => {
+                caps_lock::keyboard_light().or_else(|| inner.caps_lock_active())
+            }
+            InjectionBackend::Unavailable => None,
+        }
+    }
+
+    fn set_caps_lock(&self, active: bool) -> Result<()> {
+        match &self.backend {
+            #[cfg(feature = "linux-wayland")]
+            InjectionBackend::NativeLibei(inner) => inner.set_caps_lock(active),
+            InjectionBackend::XWayland(inner) => inner.set_caps_lock(active),
+            InjectionBackend::Unavailable => Ok(()),
         }
     }
 

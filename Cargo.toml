@@ -91,7 +91,7 @@ reis = { version = "0.2", optional = true, features = ["tokio"] }
 wayland-client = { version = "0.31", optional = true }
 wayland-protocols = { version = "0.32", optional = true, features = ["client", "unstable"] }
 wayland-protocols-wlr = { version = "0.3", optional = true, features = ["client"] }
-x11rb = { version = "0.13", features = ["randr", "xfixes", "xinput", "xtest"] }
+x11rb = { version = "0.13", features = ["randr", "xfixes", "xinput", "xkb", "xtest"] }
 
 [dev-dependencies]
 serial_test = "3"

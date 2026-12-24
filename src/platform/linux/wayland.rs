@@ -7,6 +7,7 @@ use tracing::info;
 
 use crate::platform::EventCapture;
 
+pub(crate) mod caps_lock;
 pub(crate) mod capture;
 pub(crate) mod clipboard;
 pub(crate) mod display;

@@ -17,11 +17,12 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, Ordering};
 use crate::platform::shared::pressed_keys::PressedKeys;
 use crate::platform::{DisplayManager, EventInjection};
 use x11rb::connection::Connection;
+use x11rb::protocol::xkb::{self, ConnectionExt as XkbConnectionExt};
 use x11rb::protocol::xfixes::ConnectionExt as XfixesConnectionExt;
 use x11rb::protocol::xproto::ConnectionExt as XprotoConnectionExt;
 use x11rb::protocol::xproto::{
     BUTTON_PRESS_EVENT, BUTTON_RELEASE_EVENT, KEY_PRESS_EVENT, KEY_RELEASE_EVENT,
-    MOTION_NOTIFY_EVENT,
+    KeyButMask, MOTION_NOTIFY_EVENT, ModMask,
 };
 use x11rb::protocol::xtest::ConnectionExt as XtestConnectionExt;
 use x11rb::rust_connection::RustConnection;
@@ -237,6 +238,38 @@ impl EventInjection for X11EventInjection {
             self.pressed_keys.release(keycode);
         }
 
+        Ok(())
+    }
+
+    fn caps_lock_active(&self) -> Option<bool> {
+        let (conn, screen_num) = x11rb::connect(None).ok()?;
+        let root = conn.setup().roots.get(screen_num)?.root;
+        let pointer = conn.query_pointer(root).ok()?.reply().ok()?;
+        Some(u16::from(pointer.mask) & u16::from(KeyButMask::LOCK) != 0)
+    }
+
+    fn set_caps_lock(&self, active: bool) -> Result<()> {
+        let (conn, _) = x11rb::connect(None)
+            .map_err(|err| anyhow!("failed to connect to X11 display server: {err}"))?;
+        if !conn.xkb_use_extension(1, 0)?.reply()?.supported {
+            bail!("the X server cannot set Caps Lock");
+        }
+        let locked = if active {
+            ModMask::LOCK
+        } else {
+            ModMask::from(0u16)
+        };
+        conn.xkb_latch_lock_state(
+            xkb::ID::USE_CORE_KBD.into(),
+            ModMask::LOCK,
+            locked,
+            false,
+            xkb::Group::M1,
+            ModMask::from(0u16),
+            false,
+            0,
+        )?
+        .check()?;
         Ok(())
     }
 
@@ -488,6 +521,24 @@ mod live_tests {
         server_responds();
         injection.inject_mouse_move(200, 150).expect("move should inject");
         server_responds();
+    }
+
+    #[test]
+    #[serial]
+    fn caps_lock_is_set_to_the_requested_state() {
+        if !live_test::require_live(
+            "caps_lock_is_set_to_the_requested_state",
+            wait_for_display(),
+            "no live X display",
+        ) {
+            return;
+        }
+        let injection = X11EventInjection::new();
+        let original = injection.caps_lock_active().expect("readable state");
+        for active in [true, true, false, false, original] {
+            injection.set_caps_lock(active).expect("state should be set");
+            assert_eq!(injection.caps_lock_active(), Some(active));
+        }
     }
 
     #[test]
