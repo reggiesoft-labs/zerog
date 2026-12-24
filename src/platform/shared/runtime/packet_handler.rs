@@ -20,6 +20,7 @@ use super::super::topology::{
 use super::ThreadContext;
 use super::cursor_runtime::{HandoffAck, HandoffRequest};
 use super::edge_transitions::handle_owner_cursor_position;
+use super::loops::input_loop::tick_smoother;
 use super::motion::{ControlKind, SessionMotion};
 use super::process_network_event_internal;
 use super::smoother::MovementSmoother;
@@ -480,8 +481,13 @@ fn handle_owned_event(
         if matches!(event, Event::MouseButton { pressed: true, .. }) {
             ctx.crossing.forget();
         }
+        if matches!(event, Event::MouseButton { .. } | Event::MouseWheel { .. }) {
+            smoother.aim_at_click(request_seq);
+            tick_smoother(ctx, &*ctx.injection, smoother);
+        }
         let _ =
             process_network_event_internal(&*ctx.injection, Some(Arc::clone(&ctx.mode_phase)), event);
+        smoother.resume_after_click();
         return;
     };
     let Some((x, y)) = smoother.apply_remote_motion(

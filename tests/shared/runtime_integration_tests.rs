@@ -2479,3 +2479,54 @@ fn removing_the_driving_peer_releases_input_after_its_last_injected_event() -> R
         Ok(())
     })
 }
+
+#[test]
+#[serial]
+fn clicks_land_where_the_driver_pointed_while_the_mouse_keeps_moving() -> Result<()> {
+    with_tokio_runtime(|| {
+        const CLICKS: i32 = 60;
+        let pair = TestPeerPair::new(PeerEdge::Right, PeerEdge::Left)?;
+        drive_to_edge(&pair.a, PeerEdge::Right, 540)?;
+        pair.a
+            .wait_for_mode(TransferMode::RemoteControl, DEFAULT_WAIT_TIMEOUT)?;
+        pair.a.emit_captured(suppressed_mouse_move(0, 0, 200, 0))?;
+        std::thread::sleep(MODE_STABILITY_WAIT);
+        let (start_x, start_y) = pair.b.cursor_pos();
+        pair.b.clear_injected();
+
+        for _ in 0..CLICKS {
+            pair.a.emit_captured(suppressed_mouse_move(0, 0, 5, 0))?;
+            pair.a.emit_captured(suppressed_mouse_move(0, 0, 5, 1))?;
+            pair.a.emit_captured(mouse_button(1, true))?;
+            pair.a.emit_captured(mouse_button(1, false))?;
+            pair.a.emit_captured(suppressed_mouse_move(0, 0, 3, 0))?;
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        pair.b
+            .wait_for_calls("every click", DEFAULT_WAIT_TIMEOUT, |calls| {
+                calls
+                    .iter()
+                    .filter(|call| matches!(call, InjectedCall::MouseButton { .. }))
+                    .count()
+                    == CLICKS as usize * 2
+            })?;
+
+        let mut cursor = (start_x, start_y);
+        let mut click_positions = Vec::new();
+        for call in pair.b.take_injected() {
+            match call {
+                InjectedCall::MouseMove { x, y } => cursor = (x, y),
+                InjectedCall::MouseButton { .. } => click_positions.push(cursor),
+                _ => {}
+            }
+        }
+        let expected: Vec<(i32, i32)> = (0..CLICKS)
+            .flat_map(|click| {
+                let position = (start_x + click * 13 + 10, start_y + click + 1);
+                [position, position]
+            })
+            .collect();
+        assert_eq!(click_positions, expected);
+        Ok(())
+    })
+}

@@ -769,7 +769,19 @@ impl PeerTraffic {
     ///
     /// When a trigger fires, events are immediately flushed to the active target.
     pub(crate) fn queue_input(&self, event: Event, capture_us: u64) -> Result<()> {
-        let to_send = self.batching.queue(event, capture_us);
+        self.send_batch(self.batching.queue(event, capture_us))
+    }
+
+    pub(crate) fn queue_button(
+        &self,
+        position: Event,
+        button: Event,
+        capture_us: u64,
+    ) -> Result<()> {
+        self.send_batch(self.batching.queue_button(position, button, capture_us))
+    }
+
+    fn send_batch(&self, to_send: Option<(Vec<Event>, u64)>) -> Result<()> {
         if let Some((events, coalesced)) = to_send {
             if coalesced > 0 {
                 self.metrics.record_moves_coalesced(coalesced);

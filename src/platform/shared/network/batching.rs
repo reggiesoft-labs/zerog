@@ -100,6 +100,24 @@ impl OutboundBatch {
         None
     }
 
+    pub(crate) fn queue_button(
+        &self,
+        position: Event,
+        button: Event,
+        capture_us: u64,
+    ) -> Option<(Vec<Event>, u64)> {
+        {
+            let mut batch = self
+                .pending_input
+                .lock()
+                .expect("pending_input lock poisoned");
+            if batch.pending_move.is_none() {
+                batch.pending_move = Some(position);
+            }
+        }
+        self.queue(button, capture_us)
+    }
+
     pub(crate) fn flush_if_due(&self, now_us: u64) -> Option<(Vec<Event>, u64)> {
         if self.batch_window_us == 0 {
             return None;
@@ -313,6 +331,36 @@ mod tests {
         let (events, coalesced) = result.expect("immediate mode should flush");
         assert_eq!(events.len(), 1);
         assert_eq!(coalesced, 0);
+    }
+
+    #[test]
+    fn button_carries_the_pointer_position_in_its_own_packet() {
+        let manager = OutboundBatch::new(0, 100);
+
+        let (events, _) = manager
+            .queue_button(mouse_move_by(0, 0), mouse_button(1, true), 100)
+            .expect("button should flush immediately");
+
+        assert_eq!(
+            format!("{events:?}"),
+            format!("{:?}", [mouse_move_by(0, 0), mouse_button(1, true)])
+        );
+        assert!(manager.flush_now().is_none());
+    }
+
+    #[test]
+    fn button_keeps_a_held_back_move_instead_of_adding_another() {
+        let manager = OutboundBatch::new(10_000, 100);
+        assert!(manager.queue(mouse_move_by(4, 2), 100).is_none());
+
+        let (events, _) = manager
+            .queue_button(mouse_move_by(0, 0), mouse_button(1, true), 200)
+            .expect("button should flush immediately");
+
+        assert_eq!(
+            format!("{events:?}"),
+            format!("{:?}", [mouse_move_by(4, 2), mouse_button(1, true)])
+        );
     }
 
     #[test]

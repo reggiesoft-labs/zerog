@@ -495,7 +495,7 @@ async fn run_input_loop(
     ctx.injection.keep_cursor_ready(false);
 }
 
-fn tick_smoother(
+pub(crate) fn tick_smoother(
     ctx: &ThreadContext,
     injection: &dyn crate::platform::EventInjection,
     smoother: &mut MovementSmoother,
@@ -655,7 +655,13 @@ fn process_local_event(
     };
     ctx.network.mark_input();
 
-    if let Err(err) = ctx.network.queue_input(outbound, now_us) {
+    let queued = if matches!(outbound, Event::MouseButton { .. }) {
+        let position = motion.fold_local(session_id, 0.0, 0.0).into_event();
+        ctx.network.queue_button(position, outbound, now_us)
+    } else {
+        ctx.network.queue_input(outbound, now_us)
+    };
+    if let Err(err) = queued {
         let decision = runtime_warning_limiter()
             .evaluate("queue_local_input_failed", WARN_RATE_LIMIT_POLICY);
         emit_rate_limit_rollup("runtime.health", "queue_local_input_failed", decision);

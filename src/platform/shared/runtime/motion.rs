@@ -304,6 +304,13 @@ pub(crate) struct ReceiverPlacement {
     sender_display: Option<DisplayBounds>,
     displays: Vec<DisplayBounds>,
     pending: Option<(f64, f64)>,
+    placed: std::collections::VecDeque<PlacedMotion>,
+}
+
+struct PlacedMotion {
+    packet_seq: u32,
+    total: (i64, i64),
+    position: (f64, f64),
 }
 
 impl ReceiverPlacement {
@@ -318,6 +325,7 @@ impl ReceiverPlacement {
             sender_display: None,
             displays: Vec::new(),
             pending: None,
+            placed: std::collections::VecDeque::new(),
         }
     }
 
@@ -331,6 +339,7 @@ impl ReceiverPlacement {
         self.origin = None;
         self.sender_display = None;
         self.pending = None;
+        self.placed.clear();
     }
 
     pub(crate) fn matches_session(&self, sender_id: u64, session_id: u64) -> bool {
@@ -342,6 +351,37 @@ impl ReceiverPlacement {
         self.session_id = Some(session_id);
         self.last_sequence = Some(handoff_sequence);
         self.last_total = None;
+        self.placed.clear();
+        if let Some(origin) = self.origin {
+            self.remember_placed(handoff_sequence, (0, 0), origin);
+        }
+    }
+
+    fn remember_placed(&mut self, packet_seq: u32, total: (i64, i64), position: (f64, f64)) {
+        if self.placed.len() == PENDING_MOTION_LIMIT {
+            self.placed.pop_front();
+        }
+        self.placed.push_back(PlacedMotion {
+            packet_seq,
+            total,
+            position,
+        });
+    }
+
+    pub(crate) fn placed_before(
+        &self,
+        packet_seq: u32,
+        total_dx: i64,
+        total_dy: i64,
+    ) -> Option<(f64, f64)> {
+        self.placed
+            .iter()
+            .rev()
+            .find(|motion| {
+                motion.total == (total_dx, total_dy)
+                    && sequence_is_newer(packet_seq, motion.packet_seq)
+            })
+            .map(|motion| motion.position)
     }
 
     #[cfg(test)]
@@ -469,6 +509,7 @@ impl ReceiverPlacement {
 
         self.last_sequence = Some(packet_seq);
         self.last_total = Some((total_dx, total_dy));
+        self.remember_placed(packet_seq, (total_dx, total_dy), clamped);
         self.mark_pending(clamped.0, clamped.1);
         Some(clamped)
     }

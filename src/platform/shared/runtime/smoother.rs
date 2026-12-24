@@ -8,6 +8,13 @@ pub(crate) struct MovementSmoother {
     /// also owns the target awaiting a committed injection.
     placement: ReceiverPlacement,
     buffer: PreHandoffBuffer,
+    late_click: Option<LateClick>,
+    resume_target: Option<(f64, f64)>,
+}
+
+struct LateClick {
+    packet_seq: u32,
+    position: (f64, f64),
 }
 
 impl MovementSmoother {
@@ -17,6 +24,8 @@ impl MovementSmoother {
             current: None,
             placement: ReceiverPlacement::new(),
             buffer: PreHandoffBuffer::new(),
+            late_click: None,
+            resume_target: None,
         }
     }
 
@@ -61,7 +70,36 @@ impl MovementSmoother {
             });
             return None;
         }
-        self.placement.place(packet_seq, total_dx, total_dy)
+        let target = self.placement.place(packet_seq, total_dx, total_dy);
+        self.late_click = match target {
+            Some(_) => None,
+            None => self
+                .placement
+                .placed_before(packet_seq, total_dx, total_dy)
+                .map(|position| LateClick {
+                    packet_seq,
+                    position,
+                }),
+        };
+        target
+    }
+
+    pub(crate) fn aim_at_click(&mut self, packet_seq: u32) {
+        let Some(click) = self
+            .late_click
+            .take()
+            .filter(|click| click.packet_seq == packet_seq)
+        else {
+            return;
+        };
+        self.resume_target = self.placement.pending_target().or(self.current);
+        self.placement.mark_pending(click.position.0, click.position.1);
+    }
+
+    pub(crate) fn resume_after_click(&mut self) {
+        if let Some((x, y)) = self.resume_target.take() {
+            self.placement.mark_pending(x, y);
+        }
     }
 
     pub(crate) fn buffer_early_motion(
@@ -106,6 +144,8 @@ impl MovementSmoother {
     pub(crate) fn activate(&mut self) {
         self.active = true;
         self.current = None;
+        self.late_click = None;
+        self.resume_target = None;
         self.placement.reset();
     }
 
@@ -113,6 +153,8 @@ impl MovementSmoother {
     pub(crate) fn deactivate(&mut self) {
         self.active = false;
         self.current = None;
+        self.late_click = None;
+        self.resume_target = None;
         self.placement.reset();
         self.buffer.reset();
     }
@@ -193,6 +235,48 @@ mod tests {
         smoother.commit_injection((40.0, 0.0));
         assert_eq!(smoother.apply_remote_motion(7, 14, 20, 40, 0), None);
         assert_eq!(smoother.tick(), None);
+    }
+
+    #[test]
+    fn click_overtaken_by_motion_is_aimed_at_its_own_position() {
+        let mut smoother = receiving_motion();
+        smoother.apply_remote_motion(7, 11, 20, 10, 0);
+        smoother.commit_injection(smoother.tick().unwrap());
+        smoother.apply_remote_motion(7, 13, 20, 30, 0);
+        smoother.commit_injection(smoother.tick().unwrap());
+
+        assert_eq!(smoother.apply_remote_motion(7, 12, 20, 10, 0), None);
+        smoother.aim_at_click(12);
+        assert_eq!(smoother.tick(), Some((10.0, 0.0)));
+        smoother.commit_injection((10.0, 0.0));
+        smoother.resume_after_click();
+        assert_eq!(smoother.tick(), Some((30.0, 0.0)));
+    }
+
+    #[test]
+    fn click_in_order_leaves_the_newest_target_alone() {
+        let mut smoother = receiving_motion();
+        smoother.apply_remote_motion(7, 11, 20, 10, 0);
+        smoother.apply_remote_motion(7, 12, 20, 10, 0);
+        smoother.aim_at_click(12);
+        assert_eq!(smoother.tick(), Some((10.0, 0.0)));
+        smoother.commit_injection((10.0, 0.0));
+        smoother.resume_after_click();
+        assert_eq!(smoother.tick(), None);
+    }
+
+    #[test]
+    fn overtaken_click_before_any_movement_uses_the_entry_point() {
+        let mut smoother = receiving_motion();
+        smoother.commit_injection((0.0, 0.0));
+        smoother.apply_remote_motion(7, 12, 20, 30, 0);
+        smoother.apply_remote_motion(7, 11, 20, 0, 0);
+        smoother.aim_at_click(11);
+        assert_eq!(smoother.tick(), None);
+        smoother.commit_injection((30.0, 0.0));
+        smoother.apply_remote_motion(7, 11, 20, 0, 0);
+        smoother.aim_at_click(11);
+        assert_eq!(smoother.tick(), Some((0.0, 0.0)));
     }
 
     #[test]
