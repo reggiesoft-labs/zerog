@@ -7,6 +7,7 @@
 
 use std::mem::size_of;
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_SZ, RegGetValueW};
 use windows_sys::Win32::UI::Accessibility::MOUSEKEYS;
@@ -18,6 +19,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     SystemParametersInfoW,
 };
 
+const REAPPLY_INTERVAL: Duration = Duration::from_secs(1);
+
 pub(crate) struct ForcedCursor {
     /// `Some` exactly while ZeroG is the one keeping Mouse Keys on.
     forced: Mutex<Option<Forced>>,
@@ -27,6 +30,24 @@ struct Forced {
     /// The user's Mouse Keys settings from before we turned it on.
     user_settings: MOUSEKEYS,
     mouse_devices: usize,
+    applied_at: Instant,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Upkeep {
+    PutBack,
+    Reapply,
+    Leave,
+}
+
+fn upkeep(mouse_attached: bool, mouse_present: bool, since_applied: Duration) -> Upkeep {
+    if mouse_attached {
+        Upkeep::PutBack
+    } else if !mouse_present && since_applied >= REAPPLY_INTERVAL {
+        Upkeep::Reapply
+    } else {
+        Upkeep::Leave
+    }
 }
 
 impl ForcedCursor {
@@ -37,17 +58,32 @@ impl ForcedCursor {
         }
     }
 
-    /// Turns Mouse Keys on if no mouse is attached and it is not on already.
+    /// Turns Mouse Keys on if no mouse is attached and it is not working already.
     pub(crate) fn show_if_no_mouse(&self) {
         let mut forced_state = self.forced.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(current) = forced_state.as_ref() {
-            if mouse_device_count() > current.mouse_devices {
-                put_back(&mut forced_state);
+        if let Some(current) = forced_state.as_mut() {
+            let mouse_devices = mouse_device_count();
+            match upkeep(
+                mouse_devices > current.mouse_devices,
+                mouse_present(),
+                current.applied_at.elapsed(),
+            ) {
+                Upkeep::PutBack => put_back(&mut forced_state),
+                Upkeep::Reapply => {
+                    current.mouse_devices = mouse_devices;
+                    current.applied_at = Instant::now();
+                    let reapplied = switch_on(current.user_settings, true);
+                    tracing::info!(
+                        domain = "runtime.cursor",
+                        reapplied,
+                        "Mouse Keys stopped showing the pointer: turned it off and on again"
+                    );
+                }
+                Upkeep::Leave => {}
             }
             return;
         }
-        // SAFETY: GetSystemMetrics has no memory safety preconditions.
-        if unsafe { GetSystemMetrics(SM_MOUSEPRESENT) } != 0 {
+        if mouse_present() {
             return;
         }
         let Some(mut user_settings) = read_mouse_keys() else {
@@ -55,27 +91,8 @@ impl ForcedCursor {
         };
         user_settings.dwFlags = user_flags(user_settings.dwFlags, profile_flags());
         let mouse_devices = mouse_device_count();
-        if user_settings.dwFlags & MKF_MOUSEKEYSON != 0 {
-            // Working Mouse Keys makes Windows report a mouse, so getting here
-            // means the setting reads on without being in effect (seen on a
-            // real PC). Switching it off first makes the switch on below take.
-            let mut off = user_settings;
-            off.dwFlags &= !MKF_MOUSEKEYSON;
-            write_mouse_keys(off);
-        }
-
-        let mut forced = user_settings;
-        forced.dwFlags |= MKF_AVAILABLE | MKF_MOUSEKEYSON;
-        // No Mouse Keys icon in the notification area for a setting the user did not turn on.
-        forced.dwFlags &= !MKF_INDICATOR;
-        // Keep the number pad typing numbers: Mouse Keys only reacts in the
-        // Num Lock state the keyboard is not in now.
-        if num_lock_on() {
-            forced.dwFlags &= !MKF_REPLACENUMBERS;
-        } else {
-            forced.dwFlags |= MKF_REPLACENUMBERS;
-        }
-        if write_mouse_keys(forced) {
+        let already_on = user_settings.dwFlags & MKF_MOUSEKEYSON != 0;
+        if switch_on(user_settings, already_on) {
             tracing::info!(
                 domain = "runtime.cursor",
                 "no mouse attached: turned Mouse Keys on so Windows shows the pointer"
@@ -83,6 +100,7 @@ impl ForcedCursor {
             *forced_state = Some(Forced {
                 user_settings,
                 mouse_devices,
+                applied_at: Instant::now(),
             });
         } else {
             tracing::warn!(
@@ -103,6 +121,35 @@ impl Drop for ForcedCursor {
     fn drop(&mut self) {
         self.restore();
     }
+}
+
+fn mouse_present() -> bool {
+    // SAFETY: GetSystemMetrics has no memory safety preconditions.
+    unsafe { GetSystemMetrics(SM_MOUSEPRESENT) != 0 }
+}
+
+fn switch_on(user_settings: MOUSEKEYS, off_first: bool) -> bool {
+    if off_first {
+        // Working Mouse Keys makes Windows report a mouse, so getting here
+        // means the setting reads on without being in effect (seen on a
+        // real PC). Switching it off first makes the switch on below take.
+        let mut off = user_settings;
+        off.dwFlags &= !MKF_MOUSEKEYSON;
+        write_mouse_keys(off);
+    }
+
+    let mut forced = user_settings;
+    forced.dwFlags |= MKF_AVAILABLE | MKF_MOUSEKEYSON;
+    // No Mouse Keys icon in the notification area for a setting the user did not turn on.
+    forced.dwFlags &= !MKF_INDICATOR;
+    // Keep the number pad typing numbers: Mouse Keys only reacts in the
+    // Num Lock state the keyboard is not in now.
+    if num_lock_on() {
+        forced.dwFlags &= !MKF_REPLACENUMBERS;
+    } else {
+        forced.dwFlags |= MKF_REPLACENUMBERS;
+    }
+    write_mouse_keys(forced)
 }
 
 fn put_back(forced: &mut Option<Forced>) {
@@ -227,10 +274,24 @@ fn num_lock_on() -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::user_flags;
+    use super::{REAPPLY_INTERVAL, Upkeep, upkeep, user_flags};
+    use std::time::Duration;
 
     const PROFILE_OFF: u32 = 0x3E;
     const LEFT_ON_BY_ZEROG: u32 = 0xA000_001F;
+
+    #[test]
+    fn mouse_keys_that_stopped_working_is_reapplied_at_a_limited_rate() {
+        assert_eq!(upkeep(false, false, REAPPLY_INTERVAL), Upkeep::Reapply);
+        assert_eq!(upkeep(false, false, Duration::ZERO), Upkeep::Leave);
+        assert_eq!(upkeep(false, true, REAPPLY_INTERVAL), Upkeep::Leave);
+    }
+
+    #[test]
+    fn attaching_a_mouse_puts_the_user_settings_back() {
+        assert_eq!(upkeep(true, true, Duration::ZERO), Upkeep::PutBack);
+        assert_eq!(upkeep(true, false, REAPPLY_INTERVAL), Upkeep::PutBack);
+    }
 
     #[test]
     fn mouse_keys_left_on_by_a_killed_run_goes_back_to_the_profile() {
