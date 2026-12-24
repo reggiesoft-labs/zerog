@@ -68,6 +68,7 @@ const state = {
   peerActionsInFlight: new Set(),
   windowsInput: null,
   windowsInputLoading: false,
+  windowsInputChanging: false,
   license: null,
   licenseLoading: false,
   updater: {
@@ -116,9 +117,8 @@ const ui = {
   btnPairingBlock: null,
   btnPairingCancel: null,
   windowsInputCard: null,
-  windowsInputStatus: null,
-  windowsInputApproval: null,
-  btnWinService: null,
+  windowsInputNote: null,
+  winServiceToggle: null,
   licenseTierBadge: null,
   licenseStatusText: null,
   btnActivateLicense: null,
@@ -193,9 +193,8 @@ function bindElements() {
   ui.btnPairingBlock = document.querySelector("#btn-pairing-block");
   ui.btnPairingCancel = document.querySelector("#btn-pairing-cancel");
   ui.windowsInputCard = document.querySelector("#windows-input-card");
-  ui.windowsInputStatus = document.querySelector("#windows-input-status");
-  ui.windowsInputApproval = document.querySelector("#windows-input-approval");
-  ui.btnWinService = document.querySelector("#btn-win-service");
+  ui.windowsInputNote = document.querySelector("#windows-input-note");
+  ui.winServiceToggle = document.querySelector("#win-service-toggle");
   ui.licenseTierBadge = document.querySelector("#license-tier-badge");
   ui.licenseStatusText = document.querySelector("#license-status-text");
   ui.btnActivateLicense = document.querySelector("#btn-activate-license");
@@ -1978,6 +1977,25 @@ function isWindowsPlatform() {
   return /windows/i.test(navigator.userAgent ?? "");
 }
 
+function windowsInputNote(status) {
+  if (state.windowsInputChanging) {
+    return "Waiting for Windows. Approve the prompt using this PC's own mouse or keyboard.";
+  }
+  if (!status) {
+    return state.windowsInputLoading ? "" : "Status is unavailable.";
+  }
+  if (status.service_running) {
+    return "";
+  }
+  if (status.service_installed) {
+    return "UAC Control has stopped working. Turn it off and on again.";
+  }
+  if (status.elevated) {
+    return "";
+  }
+  return "While this is off, Task Manager and other administrator windows ignore your remote mouse and keyboard. Turning it on needs approval using this PC's own mouse or keyboard.";
+}
+
 function renderWindowsInputStatus() {
   if (!ui.windowsInputCard) {
     return;
@@ -1989,44 +2007,13 @@ function renderWindowsInputStatus() {
     return;
   }
   ui.windowsInputCard.hidden = false;
-  if (!status) {
-    if (ui.windowsInputStatus) {
-      ui.windowsInputStatus.className = "setting-help uac-status uac-status--disabled";
-      ui.windowsInputStatus.textContent = state.windowsInputLoading
-        ? "Checking status..."
-        : "Status is unavailable.";
-    }
-    return;
+  if (ui.windowsInputNote) {
+    ui.windowsInputNote.textContent = windowsInputNote(status);
+    ui.windowsInputNote.hidden = !ui.windowsInputNote.textContent;
   }
-
-  if (ui.windowsInputStatus) {
-    if (status.service_running) {
-      ui.windowsInputStatus.className = "setting-help uac-status uac-status--active";
-      ui.windowsInputStatus.textContent = "Active — remote control works in admin prompts and admin windows such as Task Manager.";
-    } else if (status.secure_desktop_enabled === false) {
-      ui.windowsInputStatus.className = "setting-help uac-status uac-status--warning";
-      ui.windowsInputStatus.textContent = "Standard desktop active (less secure) — admin prompts and admin windows such as Task Manager can still freeze remote input.";
-    } else if (status.service_installed) {
-      ui.windowsInputStatus.className = "setting-help uac-status uac-status--warning";
-      ui.windowsInputStatus.textContent = "Service stopped — admin prompts and admin windows such as Task Manager will freeze remote input.";
-    } else {
-      ui.windowsInputStatus.className = "setting-help uac-status uac-status--disabled";
-      ui.windowsInputStatus.textContent = "Disabled — admin prompts and admin windows such as Task Manager will freeze remote input.";
-    }
-  }
-
-  if (ui.windowsInputApproval) {
-    ui.windowsInputApproval.hidden = status.service_installed;
-  }
-
-  if (ui.btnWinService) {
-    ui.btnWinService.textContent = status.service_installed
-      ? "Disable UAC Control"
-      : "Enable UAC Control";
-    ui.btnWinService.className = status.service_installed
-      ? "btn btn--win-service"
-      : "btn btn-primary btn--win-service";
-    ui.btnWinService.disabled = state.windowsInputLoading;
+  if (ui.winServiceToggle) {
+    ui.winServiceToggle.checked = status?.service_installed ?? false;
+    ui.winServiceToggle.disabled = !status || state.windowsInputLoading;
   }
 }
 
@@ -2057,6 +2044,7 @@ async function handleWinServiceToggle() {
   }
   const installed = state.windowsInput?.service_installed ?? false;
   state.windowsInputLoading = true;
+  state.windowsInputChanging = true;
   renderWindowsInputStatus();
   try {
     state.windowsInput = await invokeCommand(
@@ -2067,8 +2055,8 @@ async function handleWinServiceToggle() {
     showErrorBanner(unwrapErrorMessage(error));
   } finally {
     state.windowsInputLoading = false;
+    state.windowsInputChanging = false;
     renderWindowsInputStatus();
-    ui.btnWinService?.blur();
   }
 }
 
@@ -2832,10 +2820,10 @@ function bindActions() {
     );
   }
 
-  if (ui.btnWinService) {
+  if (ui.winServiceToggle) {
     replaceEventHandler(
-      ui.btnWinService,
-      "click",
+      ui.winServiceToggle,
+      "change",
       "__mouseThingWinServiceHandler",
       handleWinServiceToggle,
     );

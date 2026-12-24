@@ -107,6 +107,24 @@
             <form id="config-form" class="config-form">
               <div class="settings-card">
 
+                <div id="windows-input-card" class="setting-group setting-group--column" hidden>
+                  <div class="setting-row">
+                    <div class="setting-text">
+                      <label for="win-service-toggle" class="setting-title">UAC Control</label>
+                      <p class="setting-help">
+                        Control admin prompts and administrator windows like Task Manager from your other devices.
+                      </p>
+                    </div>
+                    <label class="switch-toggle" for="win-service-toggle">
+                      <input type="checkbox" id="win-service-toggle" name="win-service-toggle" />
+                      <span class="switch-slider"></span>
+                    </label>
+                  </div>
+                  <p id="windows-input-note" class="setting-note" aria-live="polite" hidden></p>
+                </div>
+
+                <div class="setting-divider"></div>
+
                 <div class="setting-group">
                   <div class="setting-text">
                     <label for="auto-update-toggle" class="setting-title">Automatic updates</label>
@@ -194,26 +212,6 @@
                     <input type="checkbox" id="auto-accept-files" name="auto-accept-files" />
                     <span class="switch-slider"></span>
                   </label>
-                </div>
-
-                <div class="setting-divider"></div>
-
-                <div id="windows-input-card" class="setting-group setting-group--column" hidden>
-                  <div class="setting-header-row">
-                    <div class="setting-text">
-                      <span class="setting-title">Control Windows Admin Prompts (UAC)</span>
-                      <p class="setting-help">
-                        Allows remote mouse and keyboard control when Windows asks for administrator permission, and in administrator windows such as Task Manager.
-                      </p>
-                      <p id="windows-input-status" class="setting-help uac-status uac-status--disabled">
-                        Checking status...
-                      </p>
-                      <p id="windows-input-approval" class="setting-help" hidden>
-                        Windows will ask for admin permission. Approve this prompt using this PC's own mouse or keyboard. After that, remote control works on admin prompts.
-                      </p>
-                    </div>
-                    <button type="button" id="btn-win-service" class="btn btn-primary btn--win-service">Enable UAC Control</button>
-                  </div>
                 </div>
 
                 <div class="setting-divider"></div>

@@ -487,7 +487,7 @@ describe("Tab switching and event-driven updates", () => {
       });
     });
 
-    it("renders disabled status and Enable button when service is not installed", async () => {
+    it("warns about administrator windows and leaves the switch off when service is not installed", async () => {
       Object.defineProperty(navigator, "platform", {
         value: "Win32",
         configurable: true,
@@ -516,19 +516,18 @@ describe("Tab switching and event-driven updates", () => {
 
       await switchToConfigTab();
 
-      const statusEl = document.querySelector("#windows-input-status");
-      const serviceBtn = document.querySelector("#btn-win-service");
+      const note = document.querySelector("#windows-input-note");
+      const toggle = document.querySelector("#win-service-toggle");
       const card = document.querySelector("#windows-input-card");
 
       expect(card.hidden).toBe(false);
-      expect(statusEl.textContent).toContain("Disabled");
-      expect(statusEl.classList.contains("uac-status--disabled")).toBe(true);
-      expect(serviceBtn.textContent).toBe("Enable UAC Control");
-      expect(document.querySelector("#windows-input-approval").hidden).toBe(false);
-      expect(serviceBtn.classList.contains("btn-primary")).toBe(true);
+      expect(toggle.checked).toBe(false);
+      expect(toggle.disabled).toBe(false);
+      expect(note.hidden).toBe(false);
+      expect(note.textContent).toContain("Task Manager");
     });
 
-    it("renders active status and Disable button when service is running", async () => {
+    it("turns the switch on without a warning when service is running", async () => {
       Object.defineProperty(navigator, "platform", {
         value: "Win32",
         configurable: true,
@@ -557,16 +556,61 @@ describe("Tab switching and event-driven updates", () => {
 
       await switchToConfigTab();
 
-      const statusEl = document.querySelector("#windows-input-status");
-      const serviceBtn = document.querySelector("#btn-win-service");
+      const note = document.querySelector("#windows-input-note");
+      const toggle = document.querySelector("#win-service-toggle");
       const card = document.querySelector("#windows-input-card");
 
       expect(card.hidden).toBe(false);
-      expect(statusEl.textContent).toContain("Active");
-      expect(statusEl.classList.contains("uac-status--active")).toBe(true);
-      expect(serviceBtn.textContent).toBe("Disable UAC Control");
-      expect(document.querySelector("#windows-input-approval").hidden).toBe(true);
-      expect(serviceBtn.classList.contains("btn-primary")).toBe(false);
+      expect(toggle.checked).toBe(true);
+      expect(note.hidden).toBe(true);
+    });
+
+    it.each([
+      ["turns on after approval", true],
+      ["stays off when the approval is declined", false],
+    ])("%s", async (_name, approved) => {
+      Object.defineProperty(navigator, "platform", { value: "Win32", configurable: true });
+      const off = {
+        supported: true,
+        elevated: false,
+        service_installed: false,
+        service_running: false,
+        secure_desktop_enabled: true,
+        service_reachable: false,
+      };
+      let answer;
+      clearCommandHandlers();
+      registerDefaultCommands({
+        status: defaultStatus(),
+        config: defaultConfig(),
+        commands: {
+          get_windows_input_status: () => off,
+          install_input_service: () =>
+            new Promise((resolve, reject) => {
+              answer = () =>
+                approved
+                  ? resolve({ ...off, service_installed: true, service_running: true })
+                  : reject({ code: "service_install_failed", message: "declined" });
+            }),
+        },
+      });
+      vi.resetModules();
+      await import("../main.js");
+      stubSvgMethods();
+      await initApp();
+
+      const note = document.querySelector("#windows-input-note");
+      const toggle = document.querySelector("#win-service-toggle");
+      toggle.click();
+      expect(toggle.checked).toBe(false);
+      expect(toggle.disabled).toBe(true);
+      expect(note.textContent).toContain("Approve the prompt");
+
+      answer();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(toggle.checked).toBe(approved);
+      expect(toggle.disabled).toBe(false);
+      expect(note.hidden).toBe(approved);
     });
 
     it("hides Windows UAC settings on non-Windows platforms", async () => {
