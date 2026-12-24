@@ -42,6 +42,15 @@ fn connection_registration_and_disconnect_update_state() {
 }
 
 #[test]
+fn disconnect_from_an_unknown_peer_does_not_register_it() {
+    let registry = PeerRegistry::new();
+
+    registry.mark_disconnected("stranger", "stranger", addr(9102), 0);
+
+    assert!(registry.peer_listing(0).is_empty());
+}
+
+#[test]
 fn inbound_registration_is_connected_without_a_packet_handshake() {
     let registry = PeerRegistry::new();
     let peer_addr = addr(9105);

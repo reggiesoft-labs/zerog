@@ -424,7 +424,7 @@ impl InputLoopState {
             let peer_connected = endpoint
                 .all_connections()
                 .iter()
-                .any(|conn| !conn.is_closed() && !conn.peer_id().is_empty());
+                .any(|conn| !conn.is_closed() && ctx.network.peer_addr(&conn.peer_id()).is_some());
             ctx.injection.keep_cursor_ready(peer_connected);
             endpoint.prune_closed();
             self.last_timeout_check = Instant::now();

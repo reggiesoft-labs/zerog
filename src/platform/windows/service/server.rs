@@ -679,7 +679,7 @@ fn is_installed_app_path(path: &std::path::Path) -> bool {
     let is_app = path
         .file_name()
         .is_some_and(|name| name.eq_ignore_ascii_case("ZeroG.exe"));
-    is_app && super::client::is_in_secure_directory(path)
+    is_app && super::client::is_in_program_files(path)
 }
 
 fn process_image_path(process_id: u32) -> Option<std::path::PathBuf> {
@@ -870,6 +870,9 @@ mod tests {
         let copy = folder.path().join("ZeroG.exe");
         std::fs::write(&copy, "").unwrap();
         assert!(!is_installed_app_path(&copy));
+        let windows = std::path::PathBuf::from(std::env::var("SystemRoot").unwrap());
+        assert!(super::super::client::is_in_secure_directory(&windows.join("explorer.exe")));
+        assert!(!super::super::client::is_in_program_files(&windows.join("explorer.exe")));
     }
 
     #[test]

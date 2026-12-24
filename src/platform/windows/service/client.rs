@@ -29,6 +29,17 @@ const BARRIER_PROBE_INTERVAL: Duration = Duration::from_millis(100);
 #[cfg(target_os = "windows")]
 static ADMIN_WINDOW_BLOCKED_INPUT: AtomicBool = AtomicBool::new(false);
 
+#[derive(Debug)]
+struct BlockedByAdminWindow;
+
+impl std::fmt::Display for BlockedByAdminWindow {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("an administrator window is blocking the release")
+    }
+}
+
+impl std::error::Error for BlockedByAdminWindow {}
+
 pub struct ServiceBackedInjection {
     fallback: Arc<dyn EventInjection>,
     marker: u64,
@@ -91,12 +102,43 @@ impl ServiceBackedInjection {
         let held = self.held_buttons.load(Ordering::Relaxed);
         let mut all_released = true;
         for button in (0..8).filter(|button| held & (1 << button) != 0) {
-            all_released &= self.inject_mouse_button(button, false).is_ok();
+            all_released &= self.route_mouse_button(button, false).is_ok();
         }
         for keycode in self.held_keys.held() {
-            all_released &= self.inject_key_release(keycode).is_ok();
+            all_released &= self.route_key_release(keycode).is_ok();
         }
         self.release_pending.store(!all_released, Ordering::Relaxed);
+    }
+
+    fn route_mouse_button(&self, button: u8, pressed: bool) -> Result<()> {
+        self.route(InputOp::MouseButton { button, pressed }, || {
+            self.fallback.inject_mouse_button(button, pressed)
+        })?;
+        let mask = 1u8.checked_shl(button.into()).unwrap_or(0);
+        if pressed {
+            self.held_buttons.fetch_or(mask, Ordering::Relaxed);
+        } else {
+            self.held_buttons.fetch_and(!mask, Ordering::Relaxed);
+        }
+        Ok(())
+    }
+
+    fn route_key_release(&self, keycode: u32) -> Result<()> {
+        self.route(InputOp::KeyRelease { keycode }, || {
+            self.fallback.inject_key_release(keycode)
+        })?;
+        self.held_keys.release(keycode);
+        Ok(())
+    }
+
+    fn retry_refused_release(&self, released: Result<()>) -> Result<()> {
+        if released
+            .as_ref()
+            .is_err_and(|error| !error.is::<BlockedByAdminWindow>())
+        {
+            self.release_pending.store(true, Ordering::Relaxed);
+        }
+        released
     }
 
     fn route(&self, op: InputOp, fallback: impl FnOnce() -> Result<()>) -> Result<()> {
@@ -127,7 +169,7 @@ impl ServiceBackedInjection {
                     ADMIN_WINDOW_BLOCKED_INPUT.store(true, Ordering::Relaxed);
                 }
                 if releases {
-                    bail!("an administrator window is blocking the release");
+                    return Err(BlockedByAdminWindow.into());
                 }
             }
             direct
@@ -196,16 +238,11 @@ impl EventInjection for ServiceBackedInjection {
     }
 
     fn inject_mouse_button(&self, button: u8, pressed: bool) -> Result<()> {
-        self.route(InputOp::MouseButton { button, pressed }, || {
-            self.fallback.inject_mouse_button(button, pressed)
-        })?;
-        let mask = 1u8.checked_shl(button.into()).unwrap_or(0);
+        let routed = self.route_mouse_button(button, pressed);
         if pressed {
-            self.held_buttons.fetch_or(mask, Ordering::Relaxed);
-        } else {
-            self.held_buttons.fetch_and(!mask, Ordering::Relaxed);
+            return routed;
         }
-        Ok(())
+        self.retry_refused_release(routed)
     }
 
     fn inject_mouse_wheel(&self, delta_x: i32, delta_y: i32) -> Result<()> {
@@ -224,11 +261,7 @@ impl EventInjection for ServiceBackedInjection {
     }
 
     fn inject_key_release(&self, keycode: u32) -> Result<()> {
-        self.route(InputOp::KeyRelease { keycode }, || {
-            self.fallback.inject_key_release(keycode)
-        })?;
-        self.held_keys.release(keycode);
-        Ok(())
+        self.retry_refused_release(self.route_key_release(keycode))
     }
 
     fn caps_lock_active(&self) -> Option<bool> {
@@ -723,13 +756,23 @@ fn stop_existing_service() {
 
 #[cfg(target_os = "windows")]
 pub(super) fn is_in_secure_directory(path: &std::path::Path) -> bool {
+    is_in_program_files(path) || is_below_env_directory(path, &["SystemRoot"])
+}
+
+#[cfg(target_os = "windows")]
+pub(super) fn is_in_program_files(path: &std::path::Path) -> bool {
+    is_below_env_directory(path, &["PROGRAMFILES", "PROGRAMFILES(X86)", "PROGRAMW6432"])
+}
+
+#[cfg(target_os = "windows")]
+fn is_below_env_directory(path: &std::path::Path, variables: &[&str]) -> bool {
     let canonical = match path.canonicalize() {
         Ok(p) => p,
         Err(_) => return false,
     };
 
     let mut secure_roots = Vec::new();
-    for var in &["PROGRAMFILES", "PROGRAMFILES(X86)", "PROGRAMW6432", "SystemRoot"] {
+    for var in variables {
         if let Ok(val) = std::env::var(var) {
             let p = std::path::PathBuf::from(val);
             if let Ok(canon_root) = p.canonicalize() {
@@ -1475,6 +1518,27 @@ mod tests {
             show_admin_prompt(&injection, &direct, false);
             injection.inject_mouse_move(1, 1).unwrap();
             assert_eq!(*direct.buttons.lock().unwrap(), vec![(0, true), (0, false)]);
+        });
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn a_button_let_go_during_an_admin_prompt_is_released_after_it() {
+        crate::platform::shared::test_support::with_temp_home(|| {
+            let direct = Arc::new(DesktopBoundInjection::default());
+            let injection = ServiceBackedInjection::new(direct.clone(), 42);
+            show_admin_prompt(&injection, &direct, false);
+            injection.inject_mouse_button(0, true).unwrap();
+            injection.inject_mouse_button(1, true).unwrap();
+            show_admin_prompt(&injection, &direct, true);
+            assert!(injection.inject_mouse_button(0, false).is_err());
+            assert!(injection.inject_mouse_button(1, false).is_err());
+            injection.inject_mouse_move(1, 1).unwrap();
+            direct.buttons.lock().unwrap().clear();
+            show_admin_prompt(&injection, &direct, false);
+            injection.inject_mouse_move(2, 2).unwrap();
+            injection.inject_mouse_move(3, 3).unwrap();
+            assert_eq!(*direct.buttons.lock().unwrap(), vec![(0, false), (1, false)]);
         });
     }
 

@@ -309,6 +309,9 @@ impl PeerRegistry {
         addr: SocketAddr,
         now_us: u64,
     ) {
+        if !self.state.lock().unwrap().peers.contains_key(peer_id) {
+            return;
+        }
         self.add_peer(peer_id, peer_name, addr, None);
         let mut state = self.state.lock().unwrap();
         let Some(peer) = state.peers.get_mut(peer_id) else {

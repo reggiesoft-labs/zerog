@@ -112,6 +112,9 @@ pub(crate) fn handle_received_packet(
     let request_seq = packet.seq;
     let sender_id = packet.sender_id;
     for event in packet.events {
+        if conn.is_closed() {
+            return;
+        }
         handle_received_event(ctx, conn, event, request_seq, sender_id, motion);
     }
 }
