@@ -13,8 +13,8 @@ impl PressedKeys {
         self.lock().insert(keycode);
     }
 
-    pub(crate) fn release(&self, keycode: u32) {
-        self.lock().remove(&keycode);
+    pub(crate) fn release(&self, keycode: u32) -> bool {
+        self.lock().remove(&keycode)
     }
 
     pub(crate) fn held(&self) -> Vec<u32> {

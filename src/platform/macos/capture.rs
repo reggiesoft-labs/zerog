@@ -43,6 +43,7 @@ use tokio::sync::mpsc;
 use tracing::warn;
 
 use crate::platform::shared::capture_queue;
+use crate::platform::shared::pressed_keys::PressedKeys;
 use crate::platform::{CapturePolicy, CapturedInputEvent, EventCapture};
 
 /// macOS event capture implementation using CGEventTap.
@@ -59,6 +60,7 @@ struct CaptureState {
     installed: AtomicBool,
     source_marker: u64,
     modifier_state: AtomicU16,
+    locally_held_keys: PressedKeys,
     capture_policy: Arc<AtomicU8>,
     event_rx: Mutex<Option<mpsc::Receiver<CapturedInputEvent>>>,
     run_loop: Mutex<Option<CFRunLoop>>,
@@ -72,6 +74,7 @@ impl MacosEventCapture {
                 installed: AtomicBool::new(false),
                 source_marker: local_source_marker(),
                 modifier_state: AtomicU16::new(0),
+                locally_held_keys: PressedKeys::default(),
                 capture_policy,
                 event_rx: Mutex::new(None),
                 run_loop: Mutex::new(None),
@@ -381,7 +384,14 @@ fn handle_event_tap_callback(
         capture_queue::try_send(event_tx, msg, &DROPPED_EVENTS, "macos");
     }
 
-    if deliver_locally || (is_media_event && !is_recognized_media) {
+    let mac_keycode = event.get_integer_value_field(EventField::KEYBOARD_EVENT_KEYCODE) as u32;
+    let release_owed_locally =
+        event_type == CG_EVENT_KEY_UP && state.locally_held_keys.release(mac_keycode);
+    if event_type == CG_EVENT_KEY_DOWN && deliver_locally {
+        state.locally_held_keys.press(mac_keycode);
+    }
+
+    if deliver_locally || release_owed_locally || (is_media_event && !is_recognized_media) {
         CallbackResult::Keep
     } else {
         CallbackResult::Drop

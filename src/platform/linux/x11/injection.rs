@@ -39,6 +39,16 @@ pub(crate) struct X11EventInjection {
     pressed_keys: PressedKeys,
     /// Tracks currently pressed mouse buttons (bitmask).
     pressed_buttons: AtomicU8,
+    wheel_remainder: Mutex<(i32, i32)>,
+}
+
+fn take_wheel_notches(remainder: &mut i32, delta: i32) -> i32 {
+    if delta.signum() * remainder.signum() < 0 {
+        *remainder = 0;
+    }
+    let total = remainder.saturating_add(delta);
+    *remainder = total % 120;
+    total / 120
 }
 
 impl X11EventInjection {
@@ -49,6 +59,7 @@ impl X11EventInjection {
             modifier_state: AtomicU16::new(0),
             pressed_keys: PressedKeys::default(),
             pressed_buttons: AtomicU8::new(0),
+            wheel_remainder: Mutex::new((0, 0)),
         }
     }
 }
@@ -132,7 +143,17 @@ impl EventInjection for X11EventInjection {
     }
 
     fn inject_mouse_wheel(&self, delta_x: i32, delta_y: i32) -> Result<()> {
-        if delta_x == 0 && delta_y == 0 {
+        let (notches_x, notches_y) = {
+            let mut remainder = self
+                .wheel_remainder
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            (
+                take_wheel_notches(&mut remainder.0, delta_x),
+                take_wheel_notches(&mut remainder.1, delta_y),
+            )
+        };
+        if notches_x == 0 && notches_y == 0 {
             return Ok(());
         }
 
@@ -145,20 +166,18 @@ impl EventInjection for X11EventInjection {
             .ok_or_else(|| anyhow!("X11 screen index out of bounds"))?
             .root;
 
-        if delta_y != 0 {
-            let wheel_button = if delta_y > 0 { 4 } else { 5 };
-            let steps = (delta_y.abs() / 120).max(1);
-            for _ in 0..steps {
+        if notches_y != 0 {
+            let wheel_button = if notches_y > 0 { 4 } else { 5 };
+            for _ in 0..notches_y.abs() {
                 note_raw_echo(wheel_button, true);
                 conn.xtest_fake_input(BUTTON_PRESS_EVENT, wheel_button, 0, root, 0, 0, 0)?;
                 note_raw_echo(wheel_button, false);
                 conn.xtest_fake_input(BUTTON_RELEASE_EVENT, wheel_button, 0, root, 0, 0, 0)?;
             }
         }
-        if delta_x != 0 {
-            let wheel_button = if delta_x > 0 { 7 } else { 6 };
-            let steps = (delta_x.abs() / 120).max(1);
-            for _ in 0..steps {
+        if notches_x != 0 {
+            let wheel_button = if notches_x > 0 { 7 } else { 6 };
+            for _ in 0..notches_x.abs() {
                 note_raw_echo(wheel_button, true);
                 conn.xtest_fake_input(BUTTON_PRESS_EVENT, wheel_button, 0, root, 0, 0, 0)?;
                 note_raw_echo(wheel_button, false);
@@ -469,6 +488,16 @@ mod live_tests {
         server_responds();
         injection.inject_mouse_move(200, 150).expect("move should inject");
         server_responds();
+    }
+
+    #[test]
+    fn small_wheel_steps_add_up_to_whole_notches() {
+        let mut remainder = 0;
+        let notches: Vec<i32> = [30, 30, 30, 30, 30, -60, -60, 240]
+            .into_iter()
+            .map(|delta| super::take_wheel_notches(&mut remainder, delta))
+            .collect();
+        assert_eq!(notches, [0, 0, 0, 1, 0, 0, -1, 2]);
     }
 
     #[test]
