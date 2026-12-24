@@ -1232,6 +1232,62 @@ describe("Layout drag and config updates", () => {
       expect(saves.at(-1).placements[0].x).toBe(SNAP_LEFT.x);
     });
 
+    it("keeps another machine's move of a different peer that arrives during a drag", async () => {
+      const config = placedPeer();
+      config.placements.push({
+        peer_id: "peer-b",
+        peer_label: "Beta",
+        x: SNAP_LEFT.x,
+        y: SNAP_LEFT.y,
+      });
+      await setupWithConfig(
+        [
+          buildLocalPeer(),
+          buildPeer({ peer_id: "peer-a", name: "Alpha" }),
+          buildPeer({ peer_id: "peer-b", name: "Beta" }),
+        ],
+        config,
+      );
+      const svg = document.querySelector("#layout-svg");
+      dispatchPointer(getPeerGroup("peer-a").querySelector("rect"), "pointerdown", {
+        clientX: SNAP_RIGHT.x,
+        clientY: SNAP_RIGHT.y,
+        pointerId: 1,
+        button: 0,
+      });
+      dispatchPointer(svg, "pointermove", { clientX: SNAP_RIGHT.x, clientY: 30, pointerId: 1 });
+
+      const remote = structuredClone(config);
+      remote.placements[1].y = SNAP_LEFT.y + 20;
+      fireEvent("config-sync-received", { config: remote });
+      dispatchPointer(svg, "pointerup", { pointerId: 1 });
+      await vi.advanceTimersByTimeAsync(1000);
+
+      const saved = (peerId) =>
+        savedConfig.placements.find((placement) => placement.peer_id === peerId);
+      expect(saved("peer-a").y).toBe(30);
+      expect(saved("peer-b").y).toBe(SNAP_LEFT.y + 20);
+    });
+
+    it("keeps showing a failed save while status updates and other actions succeed", async () => {
+      await setupWithConfig([buildLocalPeer()], defaultConfig(), {
+        save_config: () => Promise.reject({ code: "internal_error", message: "disk full" }),
+        restart_engine: () => defaultStatus({ engine_running: true }),
+      });
+      const toggle = document.querySelector("#share-clipboard");
+      toggle.checked = !toggle.checked;
+      toggle.dispatchEvent(new Event("change"));
+      await vi.advanceTimersByTimeAsync(1000);
+      const banner = document.querySelector("#error-banner");
+      expect(banner.textContent).toContain("disk full");
+
+      document.querySelector("#btn-engine-restart").click();
+      await vi.advanceTimersByTimeAsync(1000);
+
+      expect(banner.hidden).toBe(false);
+      expect(banner.textContent).toContain("disk full");
+    });
+
     it("does not save settings before the config has loaded", async () => {
       registerDefaultCommands({
         commands: {

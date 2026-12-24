@@ -3,6 +3,7 @@ import { createConfigSaveQueue } from "./configSaveQueue.js";
 import { renderPeerList } from "./peerList.js";
 import { formatPairingCode, formatPeerPlatformLabel, getLegacyIssueMessages, normalizePeerId } from "./peerViewModel.js";
 import { clientToSvgPoint } from "./layoutInteraction.js";
+import { mergeRemotePlacements } from "./layoutModel.js";
 import { enhanceSelect } from "./customSelect.js";
 
 function invokeCommand(command, payload) {
@@ -47,6 +48,7 @@ const state = {
   layoutDirty: false,
   configSaveFailed: false,
   configRevision: 0,
+  syncedPlacements: [],
   configSaveQueue: null,
   pendingRemoteConfig: null,
   layoutDrag: null,
@@ -692,6 +694,7 @@ function cycleModifierKeycap(keyId) {
 
 function renderConfig(config, { renderLayout = true } = {}) {
   state.config = config;
+  state.syncedPlacements = config?.placements ?? [];
   state.configDirty = false;
   state.layoutDirty = false;
   state.pendingRemoteConfig = null;
@@ -835,8 +838,32 @@ function mergeRemoteLayout(config) {
     return;
   }
   state.config = { ...state.config, placements: config.placements ?? [] };
+  state.syncedPlacements = config.placements ?? [];
   markConfigDirty();
   requestConfigSave();
+  if (isStatusTabActive()) {
+    layoutController?.renderLayoutDiagram();
+  }
+}
+
+function mergeRemoteLayoutAroundLocalEdits(config) {
+  if (!state.config) {
+    return;
+  }
+  const remotePlacements = config.placements ?? [];
+  state.config = {
+    ...state.config,
+    placements: mergeRemotePlacements(
+      state.config.placements ?? [],
+      state.syncedPlacements,
+      remotePlacements,
+    ),
+  };
+  state.syncedPlacements = remotePlacements;
+  if (state.configSaveQueue?.isBusy()) {
+    markConfigDirty();
+    requestConfigSave();
+  }
   if (isStatusTabActive()) {
     layoutController?.renderLayoutDiagram();
   }
@@ -892,6 +919,7 @@ async function setupConfigSyncListener() {
           mergeRemoteLayout(config);
           return;
         }
+        mergeRemoteLayoutAroundLocalEdits(config);
         state.pendingRemoteConfig = config;
         setConfigStatus("Remote layout update waiting for local changes.");
         return;
@@ -2029,7 +2057,7 @@ async function loadWindowsInputStatus() {
   renderWindowsInputStatus();
   try {
     state.windowsInput = await invokeTimed("get_windows_input_status");
-    clearErrorBanner();
+    clearTransientErrorBanner();
   } catch (error) {
     showErrorBanner(unwrapErrorMessage(error));
   } finally {
@@ -2050,7 +2078,7 @@ async function handleWinServiceToggle() {
     state.windowsInput = await invokeCommand(
       installed ? "uninstall_input_service" : "install_input_service",
     );
-    clearErrorBanner();
+    clearTransientErrorBanner();
   } catch (error) {
     showErrorBanner(unwrapErrorMessage(error));
   } finally {
@@ -2177,7 +2205,7 @@ async function handleLicenseSubmit() {
     state.license = updated;
     renderLicenseSurface(state.license);
     closeLicenseDialog();
-    clearErrorBanner();
+    clearTransientErrorBanner();
   } catch (error) {
     const unwrapped = unwrapErrorMessage(error);
     if (ui.licenseModalError) {
@@ -2198,7 +2226,7 @@ async function handleLicenseRemove() {
   state.licenseLoading = true;
   try {
     state.license = await invokeTimed("remove_license_key");
-    clearErrorBanner();
+    clearTransientErrorBanner();
   } catch (error) {
     showErrorBanner(unwrapErrorMessage(error));
   } finally {
@@ -2483,7 +2511,7 @@ async function loadInitialState() {
   if (failed) {
     showErrorBanner(unwrapErrorMessage(failed.reason));
   } else {
-    clearErrorBanner();
+    clearTransientErrorBanner();
   }
 }
 
@@ -2499,7 +2527,7 @@ async function restartEngineFromCard() {
     const nextStatus = await invokeCommand("restart_engine");
     renderStatus(nextStatus);
     await loadPeersSnapshot();
-    clearErrorBanner();
+    clearTransientErrorBanner();
   } catch (error) {
     await Promise.allSettled([loadStatusSnapshot(), loadPeersSnapshot()]);
     showErrorBanner(unwrapErrorMessage(error));

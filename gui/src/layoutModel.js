@@ -373,6 +373,22 @@ export function buildShownDisplays(config, peers, status = null) {
   };
 }
 
+export function mergeRemotePlacements(local, synced, remote) {
+  const byPeer = (placements) =>
+    new Map(
+      placements.map((placement) => [normalizePeerId(placement?.peer_id), placement]),
+    );
+  const syncedByPeer = byPeer(synced);
+  const merged = byPeer(remote);
+  for (const [peerId, placement] of byPeer(local)) {
+    const before = syncedByPeer.get(peerId);
+    if (before?.x !== placement?.x || before?.y !== placement?.y) {
+      merged.set(peerId, placement);
+    }
+  }
+  return [...merged.values()];
+}
+
 export function updateConfigPlacement(config, peer, x, y, peers) {
   if (!config) {
     return config;
