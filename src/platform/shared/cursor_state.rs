@@ -157,6 +157,16 @@ impl HandoffState {
             self.abandoned_redirect = Some(context);
         }
     }
+
+    fn supersede_abandoned_redirect(&mut self, peer_id: &str) {
+        if self
+            .abandoned_redirect
+            .as_ref()
+            .is_some_and(|context| context.peer_id == peer_id)
+        {
+            self.abandoned_redirect = None;
+        }
+    }
 }
 
 /// Issues motion-session ids for handoffs: nonzero, starting at 1, wrapping
@@ -347,12 +357,14 @@ impl ModePhase {
         if *peer_id == context.peer_id || *peer == context.addr {
             return false;
         }
+        let superseding_peer_id = context.peer_id.clone();
         guard.phase = HandoffPhase::Redirecting {
             peer_id: peer_id.clone(),
             peer: *peer,
             motion_session_id: *motion_session_id,
             context,
         };
+        guard.supersede_abandoned_redirect(&superseding_peer_id);
         true
     }
 
@@ -475,6 +487,7 @@ impl ModePhase {
         }
         guard.last_edge_position = Some(context.source_position);
         guard.handoff_source_position = Some(context.source_position);
+        guard.supersede_abandoned_redirect(&context.peer_id);
         guard.phase = HandoffPhase::AwaitingAck {
             context,
             timeout_reported: false,
@@ -1309,6 +1322,19 @@ mod tests {
             None
         );
         assert!(cursor.take_abandoned_redirect(Some("peer-c"), third_peer(), 7));
+        assert!(!cursor.take_abandoned_redirect(Some("peer-c"), third_peer(), 7));
+    }
+
+    #[test]
+    fn late_accept_of_an_old_redirect_does_not_release_the_session_that_replaced_it() {
+        let cursor = redirecting_cursor();
+        cursor.expire_redirect(2_000, 1_000).unwrap();
+        assert!(cursor.claim_redirecting(redirect_to_third_peer(9, 3_000)));
+        assert!(matches!(
+            cursor.resolve_redirect(Some("peer-c"), third_peer(), 9, true),
+            Some(RedirectAck::Accepted { .. })
+        ));
+
         assert!(!cursor.take_abandoned_redirect(Some("peer-c"), third_peer(), 7));
     }
 

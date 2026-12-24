@@ -143,7 +143,7 @@ impl PeerStore {
             // seeded this entry with the last known listen address,
             // which SessionLost auto-reconnect depends on. Once
             // disconnected, a later expiry clears it as before.
-            if peer.connected.is_some() {
+            if peer.connected.is_some() || peer.dial.is_pairing() {
                 peer.expired_while_in_use = true;
             } else {
                 peer.discovered = None;
@@ -313,14 +313,18 @@ impl PeerStore {
 
     pub(super) fn needs_subnet_scan(&self) -> bool {
         let registry = self.registry.read().unwrap_or_else(|e| e.into_inner());
-        registry.peers.values().all(|peer| {
-            peer.connected.is_none()
-                && !peer.dial.is_dial_in_flight()
-                && peer
-                    .discovered
-                    .as_ref()
-                    .is_none_or(|discovered| !is_advertised(discovered))
-        })
+        let idle = registry
+            .peers
+            .values()
+            .all(|peer| peer.connected.is_none() && !peer.dial.is_dial_in_flight());
+        let mut discovered = registry
+            .peers
+            .values()
+            .filter_map(|peer| peer.discovered.as_ref());
+        let found_by_scan = discovered
+            .clone()
+            .any(|discovered| discovered.fullname.contains("-subnet."));
+        idle && (found_by_scan || !discovered.any(is_advertised))
     }
 
     pub(super) fn subnet_scan_peer_ids(&self) -> Vec<String> {
@@ -633,6 +637,37 @@ mod tests {
             fullname: format!("{hostname}.{}", crate::core::policies::DISCOVERY_SERVICE_TYPE),
             platform: None,
         }
+    }
+
+    #[test]
+    fn a_peer_that_expires_while_pairing_is_dropped_when_pairing_ends() {
+        let store = PeerStore::default();
+        let addr = SocketAddr::from((Ipv4Addr::new(192, 168, 1, 77), 54321));
+        store.remember_discovered(discovered_peer("peer-b", addr, "macbook-pro.local"));
+        store.set_pairing("peer-b");
+
+        store.expire_discovered("peer-b");
+        store.set_idle("peer-b");
+
+        assert!(store.drop_if_expired("peer-b"));
+    }
+
+    #[test]
+    fn a_peer_found_by_scanning_keeps_being_rescanned_beside_an_advertised_one() {
+        let store = PeerStore::default();
+        let addr = |host| SocketAddr::from((Ipv4Addr::new(192, 168, 1, host), 54321));
+        assert!(store.needs_subnet_scan());
+        store.remember_discovered(discovered_peer("peer-b", addr(77), "macbook-pro.local"));
+        assert!(!store.needs_subnet_scan());
+
+        store.remember_discovered(DiscoveredPeer {
+            fullname: format!("peer-c-subnet.{}", crate::core::policies::DISCOVERY_SERVICE_TYPE),
+            ..discovered_peer("peer-c", addr(78), "desktop")
+        });
+        assert!(store.needs_subnet_scan());
+
+        store.set_backoff("peer-b", Instant::now());
+        assert!(store.needs_subnet_scan());
     }
 
     #[test]

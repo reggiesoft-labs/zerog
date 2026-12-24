@@ -338,6 +338,9 @@ impl RunningController {
             peer_id: peer_id.to_string(),
         });
         if self.peers.connected(peer_id).is_none() {
+            if self.peers.drop_if_expired(peer_id) {
+                let _ = self.updates.send(PeerUpdate::Removed(peer_id.to_string()));
+            }
             return Ok(None);
         }
 
@@ -381,6 +384,9 @@ impl RunningController {
             let _ = self.updates.send(PeerUpdate::ConnectionLost {
                 peer_id: peer_id.to_string(),
             });
+        }
+        if self.peers.drop_if_expired(peer_id) {
+            let _ = self.updates.send(PeerUpdate::Removed(peer_id.to_string()));
         }
         session_result?;
         Ok(connected)

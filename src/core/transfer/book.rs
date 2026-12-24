@@ -210,9 +210,16 @@ impl TransferBook {
                 .remove(transfer_id)
                 .ok_or_else(|| format!("transfer {transfer_id} not found in pending offers"))?
         };
-        create_dir_all(&target_dir)
-            .with_context(|| format!("failed to create target directory {}", target_dir.display()))
-            .map_err(|e| e.to_string())?;
+        if let Err(error) = create_dir_all(&target_dir) {
+            let _ = self.link.broadcast(Event::FileReject {
+                transfer_id: transfer_id.to_string(),
+                reason: "the receiver could not create its download folder".to_string(),
+            });
+            return Err(format!(
+                "failed to create target directory {}: {error}",
+                target_dir.display()
+            ));
+        }
         self.lock_tables().incoming.insert(
             transfer_id.to_string(),
             IncomingWrite {
@@ -784,15 +791,54 @@ mod tests {
         }
     }
 
+    #[derive(Default)]
+    struct RecordingNetwork(std::sync::Mutex<Vec<Event>>);
+    impl NetworkState for RecordingNetwork {
+        fn broadcast_packet(&self, events: Vec<Event>) -> AnyResult<()> {
+            self.0.lock().unwrap().extend(events);
+            Ok(())
+        }
+        fn active_target(&self) -> Option<SocketAddr> {
+            None
+        }
+        fn has_any_peer(&self) -> bool {
+            true
+        }
+    }
+
     fn test_book() -> Arc<TransferBook> {
+        test_book_on(Arc::new(NullNetwork))
+    }
+
+    fn test_book_on(network: Arc<dyn NetworkState>) -> Arc<TransferBook> {
         let (chunk_tx, _chunk_rx) = tokio::sync::mpsc::unbounded_channel();
-        let link: Arc<dyn SessionLink> = Arc::new(NetworkLink::new(Arc::new(NullNetwork)));
+        let link: Arc<dyn SessionLink> = Arc::new(NetworkLink::new(network));
         TransferBook::new(
             link,
             Arc::new(super::super::link::SystemClock),
             Arc::new(super::super::link::UuidIds),
             chunk_tx,
         )
+    }
+
+    #[test]
+    fn sender_is_told_when_the_download_folder_cannot_be_created() {
+        let fixture = TransferFixture::new();
+        let source = fixture.source("from", "a.txt", b"content");
+        let manifest = test_book()
+            .start_as("sender_1", "Host", None, vec![source.clone()])
+            .unwrap();
+        let network = Arc::new(RecordingNetwork::default());
+        let receiver = test_book_on(network.clone());
+        assert!(receiver.on_offer(manifest.clone()));
+
+        assert!(receiver.accept(&manifest.transfer_id, source.join("dest")).is_err());
+
+        let sent = network.0.lock().unwrap();
+        assert!(
+            matches!(&sent[..], [Event::FileReject { transfer_id, .. }] if *transfer_id == manifest.transfer_id),
+            "{sent:?}"
+        );
     }
 
     #[test]

@@ -1,5 +1,6 @@
 use crate::core::events::LayoutPlacement;
 use crate::core::layout::{ContactList, CrossingSpan, PeerEdgeChoice};
+use crate::core::peer_state::canonical_peer_id;
 use crate::platform::{DisplayBounds, PeerEdge};
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -73,13 +74,31 @@ impl LayoutState {
         peer_id: &str,
         edge: PeerEdge,
     ) -> Option<RuntimeContact> {
+        let mut inputs = self.inputs.lock().expect("layout state lock poisoned");
         let mut contacts = self.contacts.lock().expect("layout state lock poisoned");
-        let contact = contacts
-            .iter_mut()
-            .find(|contact| contact.is_fallback && contact.peer_id == peer_id)?;
-        contact.here_edge = edge;
-        contact.peer_edge = edge.opposite();
-        Some(contact.clone())
+        let moved = contacts
+            .iter()
+            .position(|contact| contact.is_fallback && contact.peer_id == peer_id)?;
+        let previous_edge = contacts[moved].here_edge;
+        for (index, contact) in contacts.iter_mut().enumerate() {
+            let new_edge = if index == moved {
+                edge
+            } else if contact.is_fallback && contact.here_edge == edge {
+                previous_edge
+            } else {
+                continue;
+            };
+            contact.here_edge = new_edge;
+            contact.peer_edge = new_edge.opposite();
+            inputs
+                .bootstrap
+                .retain(|choice| canonical_peer_id(&choice.peer_id) != contact.peer_id);
+            inputs.bootstrap.push(PeerEdgeChoice {
+                peer_id: contact.peer_id.clone(),
+                edge: new_edge,
+            });
+        }
+        Some(contacts[moved].clone())
     }
 
     pub(crate) fn contacts(&self) -> Vec<RuntimeContact> {
@@ -191,6 +210,43 @@ mod tests {
             x,
             y,
         }
+    }
+
+    #[test]
+    fn a_learned_fallback_edge_survives_a_display_change_and_swaps_with_its_occupant() {
+        let bounds = DisplayBounds::reported_or_default(None, None);
+        let state = LayoutState::default();
+        state.replace(
+            super::ContactInputs {
+                peer_addrs: HashMap::from([
+                    ("peer-a".to_string(), addr(1)),
+                    ("peer-b".to_string(), addr(2)),
+                ]),
+                ..Default::default()
+            },
+            bounds,
+        );
+        let edges = || {
+            let mut edges: Vec<_> = state
+                .contacts()
+                .into_iter()
+                .map(|contact| (contact.peer_id, contact.here_edge))
+                .collect();
+            edges.sort_by(|left, right| left.0.cmp(&right.0));
+            edges
+        };
+        let before = edges();
+        assert_ne!(before[0].1, before[1].1);
+
+        state.move_fallback_to_edge("peer-a", before[1].1).unwrap();
+
+        let swapped = vec![
+            ("peer-a".to_string(), before[1].1),
+            ("peer-b".to_string(), before[0].1),
+        ];
+        assert_eq!(edges(), swapped);
+        state.rebuild_for(bounds);
+        assert_eq!(edges(), swapped);
     }
 
     #[test]

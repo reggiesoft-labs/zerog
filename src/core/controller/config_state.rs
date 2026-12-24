@@ -9,12 +9,14 @@ use std::sync::{Arc, Mutex};
 #[derive(Clone)]
 pub(super) struct ConfigStore {
     snapshot: Arc<Mutex<ConfigSnapshot>>,
+    save_lock: Arc<Mutex<()>>,
 }
 
 impl Default for ConfigStore {
     fn default() -> Self {
         Self {
             snapshot: Arc::new(Mutex::new(ConfigSnapshot::default())),
+            save_lock: Arc::default(),
         }
     }
 }
@@ -30,6 +32,7 @@ impl ConfigStore {
         };
         Self {
             snapshot: Arc::new(Mutex::new(snapshot)),
+            save_lock: Arc::default(),
         }
     }
 
@@ -73,6 +76,7 @@ impl ConfigStore {
     }
 
     pub(super) fn persist(&self) -> CoreResult<()> {
+        let _saving = self.save_lock.lock().unwrap_or_else(|e| e.into_inner());
         let snapshot = self.snapshot();
         let app_config = config::AppConfig::from(&snapshot);
         config::save(&app_config).map_err(|e| CoreError::Config(e.to_string()))?;
